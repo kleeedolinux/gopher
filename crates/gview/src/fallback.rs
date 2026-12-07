@@ -19,6 +19,7 @@ enum Pix {
     /// Interleaved linear float RGB (3) or premultiplied RGBA (4); tone-mapped on output.
     F32 { data: Vec<f32>, ch: usize },
     /// Premultiplied BGRA, ready to show.
+    #[cfg_attr(not(feature = "svg"), allow(dead_code))]
     Bgra(Vec<u32>),
 }
 

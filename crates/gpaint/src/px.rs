@@ -58,6 +58,7 @@ pub fn unpremul(p: u32) -> u32 {
     a << 24 | f(16).min(255) << 16 | f(8).min(255) << 8 | f(0).min(255)
 }
 
+#[cfg(test)]
 /// True when the P pixel is valid (no channel above alpha).
 #[inline]
 pub fn valid_p(p: u32) -> bool {
@@ -114,7 +115,8 @@ pub fn over_sp(d: u32, s: u32) -> u32 {
     }
     let n = sa * 255 + da * (255 - sa);
     let k = da * (255 - sa);
-    let f = |sh: u32| ((((s >> sh) & 255) * 255 + ((d >> sh) & 255) * k + n / 2) / n).min(255);
+    // out_straight = (S * 255^2 + D * da * (255 - sa)) / n   (S is premultiplied)
+    let f = |sh: u32| ((((s >> sh) & 255) * 65025 + ((d >> sh) & 255) * k + n / 2) / n).min(255);
     ((n + 127) / 255) << 24 | f(16) << 16 | f(8) << 8 | f(0)
 }
 
@@ -194,9 +196,6 @@ impl Blend {
     }
     pub fn from_index(i: usize) -> Blend {
         BLENDS.get(i).copied().unwrap_or(Blend::Normal)
-    }
-    pub fn name(self) -> &'static str {
-        BLEND_NAMES[self.index()]
     }
 }
 

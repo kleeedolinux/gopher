@@ -35,12 +35,18 @@ const EXTS: &[&str] = &[
     "jpg", "jpeg", "jpe", "jfif", "png", "bmp", "dib", "gif", "tif", "tiff", "ico", "webp", "heic", "heif", "avif",
     "jxr", "wdp", "hdp", "dds",
     // Fallback decoders (no WIC codec).
-    "hif", "tga", "qoi", "ppm", "pgm", "pbm", "pnm", "pam", "hdr", "exr", "ff", "svg", "svgz", "jxl", "jp2", "j2k",
-    "j2c", "jpf", "jpx", "psd", "psb", "pcx",
+    "hif", "tga", "qoi", "ppm", "pgm", "pbm", "pnm", "pam", "hdr", "ff", "svg", "svgz", "jxl", "jp2", "j2k", "j2c",
+    "jpf", "jpx", "psd", "psb", "pcx",
     // Camera raw (WIC raw codec).
     "dng", "cr2", "cr3", "crw", "nef", "nrw", "arw", "sr2", "srf", "orf", "rw2", "raf", "pef", "srw", "erf", "kdc",
     "mrw", "x3f", "rwl", "3fr",
 ];
+
+/// Every extension the viewer lists and offers in the open dialog.
+fn exts() -> impl Iterator<Item = &'static str> {
+    // OpenEXR is an opt-in build feature (see Cargo.toml).
+    EXTS.iter().copied().chain(cfg!(feature = "exr").then_some("exr"))
+}
 
 #[derive(Clone, Copy, PartialEq)]
 enum Kind {
@@ -354,7 +360,7 @@ impl App {
                 }
                 let n = e.file_name().to_string_lossy().into_owned();
                 let ext = n.rsplit('.').next().unwrap_or("").to_ascii_lowercase();
-                if EXTS.contains(&ext.as_str()) || n.eq_ignore_ascii_case(&name) {
+                if exts().any(|e| e == ext) || n.eq_ignore_ascii_case(&name) {
                     v.push((w(&n), n));
                 }
             }
@@ -499,7 +505,7 @@ impl App {
     }
 
     unsafe fn open_dialog(&mut self) {
-        let filter = EXTS.iter().map(|e| format!("*.{e}")).collect::<Vec<_>>().join(";");
+        let filter = exts().map(|e| format!("*.{e}")).collect::<Vec<_>>().join(";");
         // Gopher's own chooser, starting in the current image's folder.
         match gcore::pick_files(Some(self.hwnd), false, &self.dir, &filter) {
             gcore::Pick::Chosen(paths) => {

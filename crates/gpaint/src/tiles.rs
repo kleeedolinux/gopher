@@ -70,6 +70,7 @@ impl Surface {
         self.px.get(y as usize * self.w as usize + x as usize).copied().unwrap_or(0)
     }
 
+    #[cfg(test)]
     pub fn set(&mut self, x: i32, y: i32, v: u32) {
         if x < 0 || y < 0 || x >= self.w || y >= self.h {
             return;
@@ -95,6 +96,7 @@ impl Surface {
         self.px.get_mut(y as usize * w..(y as usize + 1) * w).unwrap_or(&mut [])
     }
 
+    #[cfg(test)]
     pub fn rect(&self) -> Rect {
         Rect::new(0, 0, self.w, self.h)
     }
@@ -113,6 +115,7 @@ impl Surface {
         }
     }
 
+    #[cfg(test)]
     /// Copy of a sub-rectangle (clipped; `None` if nothing is left).
     pub fn sub(&self, r: Rect) -> Option<Surface> {
         let r = r.intersect(self.rect());
@@ -235,24 +238,6 @@ impl Layer {
         Some(Layer { id: next_id(), name: name.to_string(), visible: true, opacity: 100, blend: Blend::Normal, lock_alpha: false, w, h, tw, th, tiles })
     }
 
-    /// Same metadata and id, no pixels.
-    pub fn cleared(&self) -> Option<Layer> {
-        let tiles = try_vec(self.tiles.len(), None)?;
-        Some(Layer {
-            id: self.id,
-            name: self.name.clone(),
-            visible: self.visible,
-            opacity: self.opacity,
-            blend: self.blend,
-            lock_alpha: self.lock_alpha,
-            w: self.w,
-            h: self.h,
-            tw: self.tw,
-            th: self.th,
-            tiles,
-        })
-    }
-
     pub fn rect(&self) -> Rect {
         Rect::new(0, 0, self.w, self.h)
     }
@@ -305,27 +290,6 @@ impl Layer {
             return None;
         }
         Some((r, r.x0 >> TSHIFT, r.y0 >> TSHIFT, (r.x1 - 1) >> TSHIFT, (r.y1 - 1) >> TSHIFT))
-    }
-
-    /// Run `f(tile, tile_x0, tile_y0, clip)` for every tile under `r`; `clip` is the part of `r`
-    /// inside that tile, in canvas coordinates. Returns false if a tile could not be allocated.
-    pub fn edit_tiles(&mut self, r: Rect, mut f: impl FnMut(&mut [u32], i32, i32, Rect)) -> bool {
-        let Some((r, tx0, ty0, tx1, ty1)) = self.tile_span(r) else { return true };
-        let mut ok = true;
-        for ty in ty0..=ty1 {
-            for tx in tx0..=tx1 {
-                let (ox, oy) = (tx << TSHIFT, ty << TSHIFT);
-                let clip = r.intersect(Rect::new(ox, oy, ox + TS, oy + TS));
-                if clip.is_empty() {
-                    continue;
-                }
-                match self.tile_mut(tx, ty) {
-                    Some(t) => f(t, ox, oy, clip),
-                    None => ok = false,
-                }
-            }
-        }
-        ok
     }
 
     /// Fill the whole layer with one S pixel. Interior tiles share a single allocation.

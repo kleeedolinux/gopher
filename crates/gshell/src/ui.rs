@@ -96,6 +96,54 @@ pub unsafe fn aumid_of(h: HWND) -> Option<String> {
     (!s.is_empty()).then_some(s)
 }
 
+/// AppUserModelID stored in a shortcut (System.AppUserModel.ID): what a pinned packaged app
+/// has instead of a target executable.
+pub unsafe fn lnk_aumid(path: &str) -> Option<String> {
+    use gcore::windows::core::{Interface, GUID};
+    use gcore::windows::Win32::System::Com::{CoCreateInstance, IPersistFile, CLSCTX_INPROC_SERVER, STGM_READ};
+    use gcore::windows::Win32::UI::Shell::PropertiesSystem::IPropertyStore;
+    use gcore::windows::Win32::UI::Shell::{IShellLinkW, ShellLink};
+    let link: IShellLinkW = CoCreateInstance(&ShellLink, None, CLSCTX_INPROC_SERVER).ok()?;
+    let file: IPersistFile = link.cast().ok()?;
+    let p = w(path);
+    file.Load(pcw(&p), STGM_READ).ok()?;
+    let store: IPropertyStore = link.cast().ok()?;
+    let key = PROPERTYKEY { fmtid: GUID::from_u128(0x9F4C2855_9F79_4B39_A8D0_E1D42DE1D5F3), pid: 5 };
+    let s = store.GetValue(&key).ok()?.to_string();
+    (!s.is_empty()).then_some(s)
+}
+
+/// Display name of an application known by its AppUserModelID ("Calculator").
+pub unsafe fn aumid_name(aumid: &str) -> Option<String> {
+    use gcore::windows::Win32::System::Com::CoTaskMemFree;
+    use gcore::windows::Win32::UI::Shell::{IShellItem, SHCreateItemFromParsingName, SIGDN_NORMALDISPLAY};
+    if aumid.is_empty() {
+        return None;
+    }
+    let name = w(&format!("shell:AppsFolder\\{aumid}"));
+    let item: IShellItem = SHCreateItemFromParsingName(pcw(&name), None).ok()?;
+    let p = item.GetDisplayName(SIGDN_NORMALDISPLAY).ok()?;
+    let s = gcore::from_pw(p.0);
+    CoTaskMemFree(Some(p.0 as *const _));
+    (!s.is_empty()).then_some(s)
+}
+
+/// Height of `s` word-wrapped to `width` in font `f`, at most `max_lines` lines (0 if empty).
+pub unsafe fn text_height(dc: gcore::windows::Win32::Graphics::Gdi::HDC, f: gcore::windows::Win32::Graphics::Gdi::HFONT, s: &str, width: i32, max_lines: i32) -> i32 {
+    use gcore::windows::Win32::Graphics::Gdi::*;
+    if s.is_empty() {
+        return 0;
+    }
+    let old = SelectObject(dc, f.into());
+    let mut tm = TEXTMETRICW::default();
+    let _ = GetTextMetricsW(dc, &mut tm);
+    let mut buf: Vec<u16> = s.encode_utf16().collect();
+    let mut r = gcore::rect(0, 0, width.max(1), 0);
+    DrawTextW(dc, &mut buf, &mut r, DT_CALCRECT | DT_WORDBREAK | DT_EDITCONTROL | DT_NOPREFIX);
+    SelectObject(dc, old);
+    r.bottom.min(tm.tmHeight * max_lines).max(tm.tmHeight)
+}
+
 /// Target, icon file and icon index of a shortcut (.lnk). Empty strings where it has none.
 pub unsafe fn lnk_info(path: &str) -> Option<(String, String, i32)> {
     use gcore::windows::core::Interface;

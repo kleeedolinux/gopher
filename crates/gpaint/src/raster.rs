@@ -49,6 +49,7 @@ impl Cov {
         slot.as_deref_mut()
     }
 
+    #[cfg(test)]
     pub fn get(&self, x: i32, y: i32) -> u8 {
         if x < 0 || y < 0 || x >= self.w || y >= self.h {
             return 0;
@@ -272,6 +273,9 @@ pub enum Mode {
     Tint,
     /// The source's alpha removes the layer's alpha.
     Erase,
+    /// Source-over where `f` returns a *straight* pixel: fully covered or previously empty
+    /// pixels receive the source bit-exactly (moving a selection never degrades it).
+    OverS,
 }
 
 /// Recompute the layer under `r` as `base` combined with the premultiplied source colour
@@ -293,7 +297,14 @@ pub fn paint_fn(layer: &mut Layer, base: &Layer, r: Rect, sel: Option<&Mask>, mo
                 let srow = sel.map(|m| m.row(y));
                 for x in k.x0..k.x1 {
                     let mut s = f(x, y);
-                    if s != 0 {
+                    if mode == Mode::OverS {
+                        if let Some(sr) = srow {
+                            s = erase_s(s, 255 - sr.get(x as usize).copied().unwrap_or(0) as u32);
+                        }
+                        if s >> 24 == 0 {
+                            s = 0;
+                        }
+                    } else if s != 0 {
                         if let Some(sr) = srow {
                             s = mul_px(s, sr.get(x as usize).copied().unwrap_or(0) as u32);
                         }
@@ -325,6 +336,13 @@ pub fn paint_fn(layer: &mut Layer, base: &Layer, r: Rect, sel: Option<&Mask>, mo
                             Mode::Over => over_sp(b, s),
                             Mode::Tint => tint_s(b, unpremul(s) & 0x00FF_FFFF, s >> 24),
                             Mode::Erase => erase_s(b, s >> 24),
+                            Mode::OverS => {
+                                if b >> 24 == 0 {
+                                    s
+                                } else {
+                                    paint_s(b, s & 0x00FF_FFFF, s >> 24)
+                                }
+                            }
                         }
                     };
                     if let Some(d) = lt.get_mut(i) {
@@ -465,7 +483,8 @@ pub fn draw_box_shape(layer: &mut Layer, base: &Layer, sel: Option<&Mask>, kind:
             sd_round_box(px, py, hx, hy, r)
         }
     };
-    let bb = Rect::from_f(x0, y0, x1, y1, 1.0);
+    // Nothing is ever drawn outside the box itself.
+    let bb = Rect::from_f(x0, y0, x1, y1, 0.0);
     paint_fn(layer, base, bb, sel, st.mode, |x, y| {
         let (px, py) = (x as f32 + 0.5 - cx, y as f32 + 0.5 - cy);
         let c_out = cov_of(dist(px, py, hx, hy, r_out), aa);

@@ -303,8 +303,6 @@ pub fn render_float(src: &Surface, xf: &FloatXf, r: Rect) -> Option<Surface> {
     let nx = (1.0 / sx.abs()).ceil().clamp(1.0, 4.0) as i32;
     let ny = (1.0 / sy.abs()).ceil().clamp(1.0, 4.0) as i32;
     let norm = (nx * ny) as u32;
-    // Source-space step for one canvas pixel in x.
-    let (dux, dvx) = (cs / sx, -sn / sy);
     for y in 0..out.h {
         let row = out.row_mut(y);
         for (x, d) in row.iter_mut().enumerate() {
@@ -331,6 +329,5 @@ pub fn render_float(src: &Surface, xf: &FloatXf, r: Rect) -> Option<Surface> {
             }
         }
     }
-    let _ = (dux, dvx);
     Some(out)
 }

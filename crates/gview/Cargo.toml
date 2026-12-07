@@ -11,13 +11,15 @@ edition.workspace = true
 # build-dependencies (cc, nasm-rs -> jobserver -> getrandom) that do not build for the
 # host toolchain on this machine.
 [features]
-default = ["svg-text", "jxl", "jp2", "heic", "exr"]
+default = ["svg-text", "jxl", "jp2", "heic"]
 svg = ["dep:resvg"]
 # SVG <text>: shaping + system font lookup (the larger half of the SVG cost).
 svg-text = ["svg", "resvg/text", "resvg/system-fonts", "resvg/memmap-fonts"]
 jxl = ["dep:jxl-oxide"]
 jp2 = ["dep:hayro-jpeg2000"]
 heic = ["dep:zune-heic"]
+# Off by default: +464 KB and, alone among these, about +5 ms on every process start
+# (measured on fresh copies of the exe, with and without ASLR; cause not found).
 exr = ["image/exr"]
 
 [dependencies]

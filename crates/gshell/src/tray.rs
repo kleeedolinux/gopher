@@ -42,6 +42,7 @@ const NIF_MESSAGE: u32 = 1;
 const NIF_ICON: u32 = 2;
 const NIF_TIP: u32 = 4;
 const NIF_STATE: u32 = 8;
+const NIF_INFO: u32 = 0x10;
 const NIF_GUID: u32 = 0x20;
 const NIS_HIDDEN: u32 = 1;
 
@@ -54,11 +55,22 @@ const OFF_ICON: usize = 20;
 const OFF_TIP: usize = 24; // 128 wchar
 const OFF_STATE: usize = 280;
 const OFF_STATEMASK: usize = 284;
-const OFF_VERSION: usize = 800;
+const OFF_INFO: usize = 288; // 256 wchar
+const OFF_VERSION: usize = 800; // union with uTimeout
+const OFF_INFOTITLE: usize = 804; // 64 wchar
+const OFF_INFOFLAGS: usize = 932;
 const OFF_GUID: usize = 936;
+const OFF_BALLOONICON: usize = 952;
 
 fn u32_at(d: &[u8], off: usize) -> u32 {
     d.get(off..off + 4).map(|b| u32::from_le_bytes([b[0], b[1], b[2], b[3]])).unwrap_or(0)
+}
+
+/// A fixed-size UTF-16 string field of the payload (empty when the payload is too short).
+fn wstr_at(d: &[u8], off: usize, chars: usize) -> String {
+    let Some(b) = d.get(off..off + chars * 2) else { return String::new() };
+    let wide: Vec<u16> = b.chunks_exact(2).map(|c| u16::from_le_bytes([c[0], c[1]])).collect();
+    gcore::from_w(&wide)
 }
 
 // ---------- pinned set (shell mode) ----------
@@ -143,19 +155,27 @@ pub unsafe fn on_copydata(icons: &mut Vec<TrayIcon>, lparam: LPARAM) -> (isize, 
                 ic.img = None;
             }
             if flags & NIF_TIP != 0 {
-                if let Some(t) = d.get(OFF_TIP..OFF_TIP + 256) {
-                    let wide: Vec<u16> = t.chunks_exact(2).map(|c| u16::from_le_bytes([c[0], c[1]])).collect();
-                    ic.tip = gcore::from_w(&wide);
-                }
+                ic.tip = wstr_at(d, OFF_TIP, 128);
             }
             if flags & NIF_STATE != 0 && u32_at(d, OFF_STATEMASK) & NIS_HIDDEN != 0 {
                 ic.hidden = u32_at(d, OFF_STATE) & NIS_HIDDEN != 0;
+            }
+            if flags & NIF_INFO != 0 {
+                // A balloon: shown as a notification. Empty text withdraws the current one.
+                let body = wstr_at(d, OFF_INFO, 256);
+                if body.is_empty() {
+                    crate::notify::balloon_remove(ic.hwnd, ic.uid, true);
+                } else {
+                    let user_icon = HICON(u32_at(d, OFF_BALLOONICON) as usize as *mut _);
+                    crate::notify::balloon(ic, &wstr_at(d, OFF_INFOTITLE, 64), &body, u32_at(d, OFF_INFOFLAGS), user_icon);
+                }
             }
             (1, true)
         }
         NIM_DELETE => match pos {
             Some(i) => {
                 let ic = icons.remove(i);
+                crate::notify::balloon_remove(ic.hwnd, ic.uid, false); // its balloon goes with it
                 if !ic.icon.is_invalid() {
                     let _ = DestroyIcon(ic.icon);
                 }
@@ -187,6 +207,21 @@ pub unsafe fn prune(icons: &mut Vec<TrayIcon>) -> bool {
     n != icons.len()
 }
 
+/// Post one notification (mouse message, NIN_*) to an icon's owner through its callback
+/// message, packed the way the icon's version expects. (sx, sy) = anchor in screen coordinates.
+pub unsafe fn post_cb(hwnd: HWND, callback: u32, version: u32, uid: u32, m: u32, sx: i32, sy: i32) {
+    if callback == 0 {
+        return;
+    }
+    // NOTIFYICON_VERSION_4 packs the anchor point and the icon id; older versions do not.
+    let (wp, lp) = if version >= 4 {
+        (((sx as u16 as usize) | ((sy as u16 as usize) << 16)), ((m & 0xffff) | (uid << 16)) as isize)
+    } else {
+        (uid as usize, m as isize)
+    };
+    let _ = PostMessageW(Some(hwnd), callback, WPARAM(wp), LPARAM(lp));
+}
+
 /// Forward a mouse event on an icon to its owner. (sx, sy) = cursor in screen coordinates.
 pub unsafe fn forward(ic: &TrayIcon, msg: u32, sx: i32, sy: i32) {
     // The owner usually answers with a popup and needs the right to take the foreground.
@@ -199,15 +234,7 @@ pub unsafe fn forward(ic: &TrayIcon, msg: u32, sx: i32, sy: i32) {
     if ic.callback == 0 {
         return;
     }
-    let send = |m: u32| {
-        // NOTIFYICON_VERSION_4 packs the anchor point and the icon id; older versions do not.
-        let (wp, lp) = if ic.version >= 4 {
-            (((sx as u16 as usize) | ((sy as u16 as usize) << 16)), ((m & 0xffff) | (ic.uid << 16)) as isize)
-        } else {
-            (ic.uid as usize, m as isize)
-        };
-        let _ = PostMessageW(Some(ic.hwnd), ic.callback, WPARAM(wp), LPARAM(lp));
-    };
+    let send = |m: u32| unsafe { post_cb(ic.hwnd, ic.callback, ic.version, ic.uid, m, sx, sy) };
     send(msg);
     // Version 3 and later also get the "semantic" notifications after the raw mouse message.
     if ic.version >= 3 {
@@ -523,4 +550,36 @@ pub unsafe fn mirror_explorer(icons: &mut Vec<TrayIcon>) -> bool {
     }
     *cache = raw;
     true
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The balloon fields sit where the 32-bit-handle wire layout of NOTIFYICONDATAW puts them.
+    #[test]
+    fn balloon_fields() {
+        let mut d = vec![0u8; 956];
+        let put = |d: &mut Vec<u8>, off: usize, s: &str| {
+            for (i, c) in s.encode_utf16().enumerate() {
+                d[off + i * 2..off + i * 2 + 2].copy_from_slice(&c.to_le_bytes());
+            }
+        };
+        put(&mut d, OFF_INFO, "body text");
+        put(&mut d, OFF_INFOTITLE, "Title");
+        d[OFF_INFOFLAGS..OFF_INFOFLAGS + 4].copy_from_slice(&0x14u32.to_le_bytes());
+        d[OFF_BALLOONICON..OFF_BALLOONICON + 4].copy_from_slice(&0x1234u32.to_le_bytes());
+        assert_eq!(wstr_at(&d, OFF_INFO, 256), "body text");
+        assert_eq!(wstr_at(&d, OFF_INFOTITLE, 64), "Title");
+        assert_eq!(u32_at(&d, OFF_INFOFLAGS) & 0xf, 4);
+        assert_eq!(u32_at(&d, OFF_BALLOONICON), 0x1234);
+        // Layout: tip ends where the state begins, info where the timeout begins, and so on.
+        assert_eq!(OFF_TIP + 256, OFF_STATE);
+        assert_eq!(OFF_INFO + 512, OFF_VERSION);
+        assert_eq!(OFF_INFOTITLE + 128, OFF_INFOFLAGS);
+        assert_eq!(OFF_GUID + 16, OFF_BALLOONICON);
+        // A short (old) payload yields empty fields instead of reading past its end.
+        assert_eq!(wstr_at(&d[..500], OFF_INFO, 256), "");
+        assert_eq!(u32_at(&d[..500], OFF_BALLOONICON), 0);
+    }
 }

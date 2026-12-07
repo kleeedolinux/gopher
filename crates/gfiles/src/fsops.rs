@@ -17,9 +17,17 @@ use gcore::{from_w, pcw, w};
 
 pub const WM_LISTING: u32 = WM_APP + 1;
 pub const WM_CHANGED: u32 = WM_APP + 2;
+pub const WM_TREEKIDS: u32 = WM_APP + 6;
+pub const WM_FOUND: u32 = WM_APP + 7;
 
+/// The virtual root ("This PC"): parent of every drive and UNC share.
+pub const PC: &str = "::PC";
+
+pub const A_RO: u32 = 0x1;
 pub const A_HIDDEN: u32 = 0x2;
+pub const A_SYSTEM: u32 = 0x4;
 pub const A_DIR: u32 = 0x10;
+pub const A_REPARSE: u32 = 0x400;
 
 pub const OP_MOVE: u32 = 1;
 pub const OP_COPY: u32 = 2;
@@ -31,6 +39,8 @@ pub const OPF_WANTNUKEWARNING: u32 = 0x4000;
 
 /// Latest listing generation; enumeration threads abort when they are stale.
 pub static GEN: AtomicU32 = AtomicU32::new(0);
+/// Latest recursive-search generation.
+pub static SGEN: AtomicU32 = AtomicU32::new(0);
 
 /// One directory entry, 32 bytes. The name lives NUL-terminated in the shared pool.
 pub struct Entry {
@@ -78,13 +88,21 @@ pub fn join(dir: &str, name: &str) -> String {
     }
 }
 
+pub fn is_pc(p: &str) -> bool {
+    p == PC
+}
+
+/// Parent folder. Drive roots and UNC shares hang under the virtual root; the virtual root has none.
 pub fn parent(p: &str) -> Option<String> {
-    if p.len() <= 3 {
+    if is_pc(p) || p.is_empty() {
         return None;
+    }
+    if p.len() <= 3 {
+        return Some(PC.to_string());
     }
     if let Some(rest) = p.strip_prefix("\\\\") {
         if rest.split('\\').filter(|s| !s.is_empty()).count() <= 2 {
-            return None;
+            return Some(PC.to_string());
         }
     }
     let i = p.rfind('\\')?;
@@ -96,6 +114,21 @@ pub fn parent(p: &str) -> Option<String> {
     } else {
         Some(par.to_string())
     }
+}
+
+pub fn eq_ci(a: &str, b: &str) -> bool {
+    a.len() == b.len() && a.to_lowercase() == b.to_lowercase()
+}
+
+/// True when `path` is `base` or lies below it.
+pub fn is_under(path: &str, base: &str) -> bool {
+    if base.is_empty() || path.len() < base.len() || !path.is_char_boundary(base.len()) {
+        return false;
+    }
+    if !eq_ci(&path[..base.len()], base) {
+        return false;
+    }
+    path.len() == base.len() || base.ends_with('\\') || path[base.len()..].starts_with('\\')
 }
 
 pub fn leaf(p: &str) -> &str {
@@ -297,7 +330,29 @@ pub fn stop_watch(ev: isize) {
 
 // ---------- formatting ----------
 
+/// Thousands and decimal separators of the user's locale (pt-BR: '.' and ',').
+static SEP_T: AtomicU32 = AtomicU32::new(',' as u32);
+static SEP_D: AtomicU32 = AtomicU32::new('.' as u32);
+
+pub fn init_locale() {
+    // LOCALE_STHOUSAND = 0xF, LOCALE_SDECIMAL = 0xE.
+    for (lc, slot) in [(0xFu32, &SEP_T), (0xEu32, &SEP_D)] {
+        let mut b = [0u16; 8];
+        let n = unsafe { GetLocaleInfoEx(PCWSTR::null(), lc, Some(&mut b)) };
+        if n > 1 {
+            // A non-breaking space (fr, pt-PT) would look odd in a narrow column: use a plain one.
+            let c = if b[0] == 0xA0 || b[0] == 0x202F { ' ' as u32 } else { b[0] as u32 };
+            slot.store(c, Ordering::Relaxed);
+        }
+    }
+}
+
+fn sep(slot: &AtomicU32) -> char {
+    char::from_u32(slot.load(Ordering::Relaxed)).unwrap_or('.')
+}
+
 pub fn commas(mut n: u64) -> String {
+    let t = sep(&SEP_T).to_string();
     let mut parts = Vec::new();
     loop {
         if n < 1000 {
@@ -308,7 +363,7 @@ pub fn commas(mut n: u64) -> String {
         n /= 1000;
     }
     parts.reverse();
-    parts.join(",")
+    parts.join(&t)
 }
 
 pub fn fmt_size_kb(size: u64) -> String {
@@ -326,13 +381,320 @@ pub fn fmt_bytes(size: u64) -> String {
         v /= 1024.0;
         u += 1;
     }
-    if v < 10.0 {
+    let s = if v < 10.0 {
         format!("{v:.2} {}", units[u])
     } else if v < 100.0 {
         format!("{v:.1} {}", units[u])
     } else {
         format!("{v:.0} {}", units[u])
+    };
+    let d = sep(&SEP_D);
+    if d == '.' {
+        s
+    } else {
+        s.replace('.', &d.to_string())
     }
+}
+
+// ---------- text matching (UTF-16, case-insensitive) ----------
+
+pub fn lower(c: u16) -> u16 {
+    if c < 128 {
+        if (b'A' as u16..=b'Z' as u16).contains(&c) {
+            c + 32
+        } else {
+            c
+        }
+    } else {
+        match char::from_u32(c as u32).and_then(|ch| ch.to_lowercase().next()) {
+            Some(l) if (l as u32) < 0x10000 => l as u16,
+            _ => c,
+        }
+    }
+}
+
+/// `needle` is already lower-cased.
+pub fn contains_ci(hay: &[u16], needle: &[u16]) -> bool {
+    if needle.len() > hay.len() {
+        return false;
+    }
+    (0..=hay.len() - needle.len()).any(|i| hay[i..i + needle.len()].iter().zip(needle).all(|(&a, &b)| lower(a) == b))
+}
+
+pub fn starts_ci(hay: &[u16], needle: &[u16]) -> bool {
+    needle.len() <= hay.len() && hay.iter().zip(needle).all(|(&a, &b)| lower(a) == b)
+}
+
+/// Case-insensitive wildcard match (`*`, `?`); `pat` is already lower-cased.
+pub fn wild(pat: &[u16], s: &[u16]) -> bool {
+    let (mut p, mut i) = (0usize, 0usize);
+    let mut star: Option<(usize, usize)> = None;
+    while i < s.len() {
+        if p < pat.len() && (pat[p] == b'?' as u16 || pat[p] == lower(s[i])) {
+            p += 1;
+            i += 1;
+        } else if p < pat.len() && pat[p] == b'*' as u16 {
+            star = Some((p, i));
+            p += 1;
+        } else if let Some((sp, si)) = star {
+            p = sp + 1;
+            i = si + 1;
+            star = Some((sp, si + 1));
+        } else {
+            return false;
+        }
+    }
+    pat[p..].iter().all(|&c| c == b'*' as u16)
+}
+
+// ---------- folder tree (directories only) ----------
+
+/// One sub-folder for the navigation tree.
+pub struct Kid {
+    pub name: String,
+    pub attr: u32,
+    /// Has (or may have) sub-folders of its own: show an expand arrow.
+    pub kids: bool,
+}
+
+unsafe fn find_first(dir: &str, fd: &mut WIN32_FIND_DATAW, large: bool) -> Result<HANDLE, u32> {
+    let mut pat = wpath(dir);
+    pat.pop();
+    if pat.last() != Some(&(b'\\' as u16)) {
+        pat.push(b'\\' as u16);
+    }
+    pat.push(b'*' as u16);
+    pat.push(0);
+    let flags = if large { FIND_FIRST_EX_LARGE_FETCH } else { FIND_FIRST_EX_FLAGS(0) };
+    FindFirstFileExW(PCWSTR(pat.as_ptr()), FindExInfoBasic, fd as *mut _ as *mut c_void, FindExSearchNameMatch, None, flags).map_err(|e| ((e.code().0 as u32) & 0xffff).max(1))
+}
+
+fn dots(name: &[u16]) -> bool {
+    let dot = b'.' as u16;
+    name.is_empty() || (name.len() == 1 && name[0] == dot) || (name.len() == 2 && name[0] == dot && name[1] == dot)
+}
+
+/// Does `path` contain a sub-folder? Looks at the first entries only; a huge folder of files counts as "maybe".
+pub fn has_subdir(path: &str, hidden: bool) -> bool {
+    unsafe {
+        let mut fd = WIN32_FIND_DATAW::default();
+        let Ok(h) = find_first(path, &mut fd, false) else { return false };
+        let mut n = 0;
+        let found = loop {
+            let len = fd.cFileName.iter().position(|&c| c == 0).unwrap_or(fd.cFileName.len());
+            if fd.dwFileAttributes & A_DIR != 0 && !dots(&fd.cFileName[..len]) && (hidden || fd.dwFileAttributes & A_HIDDEN == 0) {
+                break true;
+            }
+            n += 1;
+            if n >= 256 {
+                break true;
+            }
+            if FindNextFileW(h, &mut fd).is_err() {
+                break false;
+            }
+        };
+        let _ = FindClose(h);
+        found
+    }
+}
+
+/// Sub-folders of `path` in Explorer's name order, each with its "has sub-folders" flag.
+pub fn list_dirs(path: &str, hidden: bool) -> Vec<Kid> {
+    let mut names: Vec<(Vec<u16>, u32)> = Vec::new();
+    unsafe {
+        let mut fd = WIN32_FIND_DATAW::default();
+        let Ok(h) = find_first(path, &mut fd, true) else { return Vec::new() };
+        loop {
+            let len = fd.cFileName.iter().position(|&c| c == 0).unwrap_or(fd.cFileName.len());
+            if fd.dwFileAttributes & A_DIR != 0 && !dots(&fd.cFileName[..len]) && (hidden || fd.dwFileAttributes & A_HIDDEN == 0) {
+                let mut n = fd.cFileName[..len].to_vec();
+                n.push(0);
+                names.push((n, fd.dwFileAttributes));
+            }
+            if FindNextFileW(h, &mut fd).is_err() {
+                break;
+            }
+        }
+        let _ = FindClose(h);
+        names.sort_unstable_by(|a, b| StrCmpLogicalW(PCWSTR(a.0.as_ptr()), PCWSTR(b.0.as_ptr())).cmp(&0));
+    }
+    names
+        .into_iter()
+        .map(|(n, attr)| {
+            let name = from_w(&n);
+            // Junctions and symlinks are not probed (they may point anywhere, including slow places).
+            let kids = attr & A_REPARSE != 0 || has_subdir(&join(path, &name), hidden);
+            Kid { name, attr, kids }
+        })
+        .collect()
+}
+
+/// Names of the sub-folders of `path` in Explorer's order, at most `cap` (breadcrumb dropdowns).
+pub fn sub_names(path: &str, hidden: bool, cap: usize) -> Vec<String> {
+    let mut names: Vec<Vec<u16>> = Vec::new();
+    unsafe {
+        let mut fd = WIN32_FIND_DATAW::default();
+        let Ok(h) = find_first(path, &mut fd, true) else { return Vec::new() };
+        loop {
+            let len = fd.cFileName.iter().position(|&c| c == 0).unwrap_or(fd.cFileName.len());
+            if fd.dwFileAttributes & A_DIR != 0 && !dots(&fd.cFileName[..len]) && (hidden || fd.dwFileAttributes & A_HIDDEN == 0) {
+                let mut n = fd.cFileName[..len].to_vec();
+                n.push(0);
+                names.push(n);
+            }
+            if names.len() >= cap * 8 || FindNextFileW(h, &mut fd).is_err() {
+                break;
+            }
+        }
+        let _ = FindClose(h);
+        names.sort_unstable_by(|a, b| StrCmpLogicalW(PCWSTR(a.as_ptr()), PCWSTR(b.as_ptr())).cmp(&0));
+    }
+    names.truncate(cap);
+    names.iter().map(|n| from_w(n)).collect()
+}
+
+// ---------- recursive search ----------
+
+pub struct FoundItem {
+    /// Index into `Found::dirs`.
+    pub dir: u32,
+    /// Offset of the NUL-terminated name in `Found::names`.
+    pub name: u32,
+    pub len: u16,
+    pub attr: u32,
+    pub size: u64,
+    pub mtime: u64,
+}
+
+/// One batch of search results.
+pub struct Found {
+    pub gen: u32,
+    pub dirs: Vec<String>,
+    pub names: Vec<u16>,
+    pub items: Vec<FoundItem>,
+    pub done: bool,
+}
+
+const SEARCH_CAP: usize = 200_000;
+
+unsafe fn post_found(hw: isize, f: Found) {
+    let b = Box::into_raw(Box::new(f));
+    if PostMessageW(Some(HWND(hw as *mut c_void)), WM_FOUND, WPARAM(0), LPARAM(b as isize)).is_err() {
+        drop(Box::from_raw(b));
+    }
+}
+
+/// Walk the tree under `root` (breadth first, so near results come first) and stream every entry whose name
+/// matches `query` (lower-cased; substring, or a `*`/`?` pattern) as WM_FOUND batches. Stops when SGEN moves on.
+pub fn spawn_search(hwnd: HWND, root: String, query: Vec<u16>, hidden: bool, gen: u32) {
+    let hw = hwnd.0 as isize;
+    std::thread::spawn(move || unsafe {
+        let wildcard = query.iter().any(|&c| c == b'*' as u16 || c == b'?' as u16);
+        let fresh = || Found { gen, dirs: Vec::new(), names: Vec::new(), items: Vec::new(), done: false };
+        let mut batch = fresh();
+        let mut queue = std::collections::VecDeque::new();
+        queue.push_back(root);
+        let mut last = std::time::Instant::now();
+        let (mut total, mut seen) = (0usize, 0u32);
+        'walk: while let Some(dir) = queue.pop_front() {
+            let mut fd = WIN32_FIND_DATAW::default();
+            let Ok(h) = find_first(&dir, &mut fd, true) else { continue };
+            let mut slot: Option<u32> = None;
+            loop {
+                let len = fd.cFileName.iter().position(|&c| c == 0).unwrap_or(fd.cFileName.len());
+                let name = &fd.cFileName[..len];
+                let attr = fd.dwFileAttributes;
+                if !dots(name) && (hidden || attr & A_HIDDEN == 0) {
+                    if if wildcard { wild(&query, name) } else { contains_ci(name, &query) } {
+                        let d = match slot {
+                            Some(d) => d,
+                            None => {
+                                batch.dirs.push(dir.clone());
+                                let d = (batch.dirs.len() - 1) as u32;
+                                slot = Some(d);
+                                d
+                            }
+                        };
+                        let off = batch.names.len() as u32;
+                        batch.names.extend_from_slice(name);
+                        batch.names.push(0);
+                        batch.items.push(FoundItem {
+                            dir: d,
+                            name: off,
+                            len: len as u16,
+                            attr,
+                            size: (fd.nFileSizeHigh as u64) << 32 | fd.nFileSizeLow as u64,
+                            mtime: (fd.ftLastWriteTime.dwHighDateTime as u64) << 32 | fd.ftLastWriteTime.dwLowDateTime as u64,
+                        });
+                        total += 1;
+                    }
+                    if attr & A_DIR != 0 && attr & A_REPARSE == 0 {
+                        queue.push_back(join(&dir, &String::from_utf16_lossy(name)));
+                    }
+                }
+                seen = seen.wrapping_add(1);
+                if seen & 0xff == 0 {
+                    if SGEN.load(Ordering::Relaxed) != gen {
+                        let _ = FindClose(h);
+                        return;
+                    }
+                    if !batch.items.is_empty() && last.elapsed().as_millis() >= 150 {
+                        post_found(hw, std::mem::replace(&mut batch, fresh()));
+                        slot = None;
+                        last = std::time::Instant::now();
+                    }
+                }
+                if total >= SEARCH_CAP || FindNextFileW(h, &mut fd).is_err() {
+                    break;
+                }
+            }
+            let _ = FindClose(h);
+            if total >= SEARCH_CAP || SGEN.load(Ordering::Relaxed) != gen {
+                break 'walk;
+            }
+        }
+        if SGEN.load(Ordering::Relaxed) == gen {
+            batch.done = true;
+            post_found(hw, batch);
+        }
+    });
+}
+
+// ---------- drives ----------
+
+pub const DRIVE_REMOVABLE: u32 = 2;
+pub const DRIVE_FIXED: u32 = 3;
+pub const DRIVE_REMOTE: u32 = 4;
+pub const DRIVE_CDROM: u32 = 5;
+pub const DRIVE_RAMDISK: u32 = 6;
+
+/// Drive roots ("C:\") with their type. No disk access.
+pub fn drive_roots() -> Vec<(String, u32)> {
+    let mut v = Vec::new();
+    unsafe {
+        let mask = GetLogicalDrives();
+        for i in 0..26u32 {
+            if mask & (1 << i) != 0 {
+                let root = format!("{}:\\", (b'A' + i as u8) as char);
+                let wr = w(&root);
+                v.push((root, GetDriveTypeW(pcw(&wr))));
+            }
+        }
+    }
+    v
+}
+
+/// (total, free) bytes of the volume holding `path`.
+pub fn disk_space(path: &str) -> Option<(u64, u64)> {
+    let wp = wpath(path);
+    let (mut free, mut total) = (0u64, 0u64);
+    unsafe { GetDiskFreeSpaceExW(pcw(&wp), Some(&mut free), Some(&mut total), None).ok()? };
+    Some((total, free))
+}
+
+/// Is it safe to ask this drive for its label / free space on the UI thread? (No floppies, CDs or network.)
+pub fn drive_is_quick(root: &str, kind: u32) -> bool {
+    kind == DRIVE_FIXED || kind == DRIVE_RAMDISK || (kind == DRIVE_REMOVABLE && !root.starts_with('A') && !root.starts_with('B'))
 }
 
 /// FILETIME (UTC) -> "short date time" in the user's locale. Writes UTF-16 into `out`, returns length.
@@ -483,6 +845,21 @@ pub unsafe fn clip_get(hwnd: HWND) -> Option<(Vec<String>, bool)> {
     }
     let _ = CloseClipboard();
     Some((out, mv))
+}
+
+/// Put plain text on the clipboard (CF_UNICODETEXT).
+pub unsafe fn clip_set_text(hwnd: HWND, text: &str) {
+    let bytes: Vec<u8> = text.encode_utf16().chain(std::iter::once(0)).flat_map(|c| c.to_le_bytes()).collect();
+    let Some(hg) = global_from(&bytes) else { return };
+    if OpenClipboard(Some(hwnd)).is_err() {
+        let _ = GlobalFree(Some(hg));
+        return;
+    }
+    let _ = EmptyClipboard();
+    if SetClipboardData(13, Some(HANDLE(hg.0))).is_err() {
+        let _ = GlobalFree(Some(hg));
+    }
+    let _ = CloseClipboard();
 }
 
 pub unsafe fn clip_clear(hwnd: HWND) {

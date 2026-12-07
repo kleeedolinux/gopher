@@ -185,6 +185,7 @@ impl Compositor {
         Some(out)
     }
 
+    #[cfg(test)]
     /// Bytes held by tiles the cache owns exclusively (diagnostics).
     pub fn own_bytes(&self) -> usize {
         self.tiles.iter().flatten().filter(|t| Arc::strong_count(t) == 1).count() * crate::tiles::TILE_BYTES

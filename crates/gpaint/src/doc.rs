@@ -66,14 +66,6 @@ impl Document {
         self.layers.get_mut(i).map(Arc::make_mut)
     }
 
-    /// Selection bounds, or the whole canvas when nothing is selected.
-    pub fn sel_bounds(&self) -> Rect {
-        match &self.sel {
-            Some(m) => m.bounds().unwrap_or(Rect::EMPTY),
-            None => self.rect(),
-        }
-    }
-
     pub fn unique_name(&self, base: &str) -> String {
         let mut n = self.layers.len() + 1;
         loop {
@@ -206,6 +198,9 @@ impl Document {
 
     /// Resample every layer to nw x nh (interpolation runs on premultiplied pixels).
     pub fn resize(&self, nw: i32, nh: i32, filter: Filter) -> Option<Document> {
+        if nw == self.w && nh == self.h {
+            return Some(Document { sel: None, ..self.clone() });
+        }
         self.map_layers(nw, nh, |l| {
             if l.tile_count() == 0 {
                 return Layer::new(nw, nh, "");

@@ -7,12 +7,15 @@
 #![windows_subsystem = "windows"]
 
 mod anim;
+mod center;
 mod desktop;
 mod icons;
+mod notify;
 mod overflow;
 mod startmenu;
 mod taskbar;
 mod thumbs;
+mod toasts;
 mod tray;
 mod ui;
 
@@ -32,8 +35,24 @@ const WINLOGON: &str = "Software\\Microsoft\\Windows NT\\CurrentVersion\\Winlogo
 static SHELL_MODE: AtomicBool = AtomicBool::new(false);
 /// The taskbar window, readable from the keyboard hook thread.
 static TASKBAR: AtomicIsize = AtomicIsize::new(0);
-/// True while the thumbnail flyout is open (the hook thread then reports Esc).
-pub static FLYOUT_OPEN: AtomicBool = AtomicBool::new(false);
+/// True while the thumbnail flyout is open (Esc then closes it).
+static FLYOUT_OPEN: AtomicBool = AtomicBool::new(false);
+
+/// The thumbnail flyout (a no-activate popup: it never gets keys itself) opened or closed.
+/// Shell mode: the keyboard hook thread reports Esc while it is open. Test mode has no hook:
+/// Esc is registered as a hotkey of the taskbar for exactly as long as the flyout is open.
+pub unsafe fn set_flyout_open(open: bool) {
+    use gcore::windows::Win32::UI::Input::KeyboardAndMouse::{RegisterHotKey, UnregisterHotKey, MOD_NOREPEAT};
+    if FLYOUT_OPEN.swap(open, Ordering::Relaxed) == open || SHELL_MODE.load(Ordering::Relaxed) {
+        return;
+    }
+    let bar = HWND(TASKBAR.load(Ordering::Relaxed) as *mut _);
+    if open {
+        let _ = RegisterHotKey(Some(bar), taskbar::HK_ESC, MOD_NOREPEAT, VK_ESCAPE.0 as u32);
+    } else {
+        let _ = UnregisterHotKey(Some(bar), taskbar::HK_ESC);
+    }
+}
 
 // ---------- keyboard hook (its own thread) ----------
 
@@ -136,6 +155,8 @@ pub unsafe fn quit() {
     startmenu::hide();
     thumbs::hide();
     overflow::hide();
+    center::hide();
+    notify::hide_all();
     tray::drop_remote();
     if shell {
         taskbar::set_work_area(gcore::rect(0, 0, GetSystemMetrics(SM_CXSCREEN), GetSystemMetrics(SM_CYSCREEN)));
@@ -199,6 +220,38 @@ unsafe fn cli(arg: &str) -> bool {
             // Ask the running shell to leave through its real exit path (work area restored,
             // explorer started in shell mode) instead of tearing its window down from outside.
             let (t, m) = (w(taskbar::TITLE), w(taskbar::EXIT_MSG));
+            let msg = RegisterWindowMessageW(pcw(&m));
+            for class in ["Shell_TrayWnd", "GopherTaskbar"] {
+                let c = w(class);
+                if let Ok(h) = FindWindowW(pcw(&c), pcw(&t)) {
+                    if !h.is_invalid() && msg != 0 {
+                        let _ = PostMessageW(Some(h), msg, WPARAM(0), LPARAM(0));
+                    }
+                }
+            }
+        }
+        "--notify-test" => {
+            // Hidden: make the running shell raise a notification (title, text).
+            let mut data: Vec<u16> = Vec::new();
+            for a in std::env::args().skip(2).take(2) {
+                data.extend(a.encode_utf16());
+                data.push(0);
+            }
+            let cds = gcore::windows::Win32::System::DataExchange::COPYDATASTRUCT { dwData: taskbar::NOTIFY_TEST, cbData: (data.len() * 2) as u32, lpData: data.as_mut_ptr() as *mut _ };
+            let t = w(taskbar::TITLE);
+            for class in ["Shell_TrayWnd", "GopherTaskbar"] {
+                let c = w(class);
+                if let Ok(h) = FindWindowW(pcw(&c), pcw(&t)) {
+                    if !h.is_invalid() {
+                        let mut r = 0usize;
+                        SendMessageTimeoutW(h, WM_COPYDATA, WPARAM(0), LPARAM(&cds as *const _ as isize), SMTO_ABORTIFHUNG, 2000, Some(&mut r));
+                    }
+                }
+            }
+        }
+        "--center" => {
+            // Hidden: toggle the notification center of the running shell.
+            let (t, m) = (w(taskbar::TITLE), w(taskbar::CENTER_MSG));
             let msg = RegisterWindowMessageW(pcw(&m));
             for class in ["Shell_TrayWnd", "GopherTaskbar"] {
                 let c = w(class);
@@ -413,8 +466,12 @@ fn main() {
 
         thumbs::create();
         overflow::create();
+        notify::create();
+        center::create();
         let tb = taskbar::create(shell_mode);
         TASKBAR.store(tb.0 as isize, Ordering::Relaxed);
+        // Other applications' toasts, on a thread of their own that sleeps until one arrives.
+        toasts::start(tb, shell_mode);
         startmenu::create();
         if shell_mode {
             let desk = desktop::create(false);

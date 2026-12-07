@@ -8,7 +8,7 @@ use crate::anim;
 use crate::icons::{self, Img};
 use crate::tray::{self, TrayIcon};
 use crate::ui::*;
-use crate::{desktop, overflow, startmenu, thumbs};
+use crate::{center, desktop, notify, overflow, startmenu, thumbs};
 use gcore::windows::core::PCWSTR;
 use gcore::windows::Win32::Foundation::*;
 use gcore::windows::Win32::Globalization::{GetDateFormatEx, GetTimeFormatEx, DATE_LONGDATE, DATE_SHORTDATE, TIME_NOSECONDS};
@@ -20,6 +20,7 @@ use gcore::windows::Win32::UI::Controls::*;
 use gcore::windows::Win32::UI::Input::KeyboardAndMouse::*;
 use gcore::windows::Win32::UI::WindowsAndMessaging::*;
 use gcore::{fill, pcw, rect, sc, text, w, Paint};
+use std::rc::Rc;
 
 /// A lone tap of the Win key (posted by the keyboard hook thread).
 pub const WM_STARTKEY: u32 = WM_APP + 1;
@@ -27,7 +28,13 @@ pub const WM_STARTKEY: u32 = WM_APP + 1;
 pub const WM_TASKMGR: u32 = WM_APP + 2;
 /// Esc while the thumbnail flyout is open (posted by the keyboard hook thread).
 pub const WM_ESCKEY: u32 = WM_APP + 3;
+/// The toast listener thread reports the system's toasts (lParam = boxed `toasts::Batch`).
+pub const WM_TOASTS: u32 = WM_APP + 4;
 pub const TITLE: &str = "GopherTaskbar";
+/// Registered message that toggles the notification center (`gshell --center`).
+pub const CENTER_MSG: &str = "GopherShellCenter";
+/// WM_COPYDATA dwData of `gshell --notify-test`: "title\0text\0" in UTF-16.
+pub const NOTIFY_TEST: usize = 0x474E_5446;
 /// Registered message that makes a running shell leave cleanly (`gshell --exit`).
 pub const EXIT_MSG: &str = "GopherShellExit";
 
@@ -44,6 +51,9 @@ const HK_SNAP_FULL: i32 = 10;
 const HK_SNAP_REGION: i32 = 11;
 const HK_SNAP_WINDOW: i32 = 12;
 const HK_WINX: i32 = 13;
+const HK_CENTER: i32 = 14;
+/// Esc, registered only while the thumbnail flyout is open in test mode (see `set_flyout_open`).
+pub const HK_ESC: i32 = 15;
 
 /// Minute clock (re-armed after every tick, aligned to the minute boundary).
 const T_CLOCK: usize = 1;
@@ -77,9 +87,12 @@ struct Task {
     /// The window's own icon handle (not owned; null if it has none): tells us when to re-render.
     raw: HICON,
     /// The button icon, rendered at the bar's icon size.
-    img: Option<Img>,
-    /// Grouping key: the owning executable's path (lowercase).
+    img: Option<Rc<Img>>,
+    /// Grouping key: the owning executable's path (lowercase); for a packaged (UWP) app,
+    /// which lives in the shared ApplicationFrameHost, `shell:AppsFolder\<AUMID>`.
     key: String,
+    /// The window's AppUserModelID (empty if it has none).
+    aumid: String,
 }
 
 /// An application pinned to the bar (HKCU\Software\Gopher\Taskbar, in bar order).
@@ -88,7 +101,9 @@ struct Pin {
     path: String,
     /// Executable it stands for (lowercase), matched against running windows. May be empty.
     key: String,
-    img: Option<Img>,
+    /// AppUserModelID it stands for (packaged apps have no executable to match). May be empty.
+    aumid: String,
+    img: Option<Rc<Img>>,
 }
 
 /// One button on the bar: a pinned app (running or not) or a group of running windows.
@@ -111,6 +126,19 @@ struct Vis {
     /// 0 -> 1 cross-fades of the hover and active backgrounds.
     hover: f32,
     active: f32,
+    /// What the button looked like at the last rebuild (for the ghost it leaves behind).
+    img: Option<Rc<Img>>,
+    running: bool,
+}
+
+/// What is left of a button whose application closed: it fades and shrinks away in place
+/// while its neighbours close the gap.
+struct Ghost {
+    x: f32,
+    img: Option<Rc<Img>>,
+    running: bool,
+    /// 1 -> 0.
+    fade: f32,
 }
 
 #[derive(PartialEq, Clone, Copy, Debug)]
@@ -124,6 +152,7 @@ enum Hit {
     Net,
     Vol,
     Clock,
+    Bell,
     Desk,
 }
 
@@ -143,6 +172,7 @@ pub struct Tb {
     bdrag_x: i32,
     /// Parallel to `groups`.
     vis: Vec<Vis>,
+    ghosts: Vec<Ghost>,
     anim_on: std::cell::Cell<bool>,
     anim_t: std::cell::Cell<u32>,
     /// False until the bar is fully created (no entrance animation for the initial buttons).
@@ -158,10 +188,12 @@ pub struct Tb {
     f_text: HFONT,
     f_glyph: HFONT,
     f_small: HFONT,
+    f_badge: HFONT,
     tip: HWND,
     tipbuf: Vec<u16>,
     shellhook: u32,
     exitmsg: u32,
+    centermsg: u32,
     min_all: Vec<HWND>,
     tracking: bool,
     poll_on: bool,
@@ -198,6 +230,7 @@ struct Layout {
     net: RECT,
     vol: RECT,
     clock: RECT,
+    bell: RECT,
     desk: RECT,
 }
 
@@ -217,7 +250,8 @@ impl Tb {
         let s = |v| sc(self.hwnd, v);
         let (h, wd) = (rc.bottom, rc.right);
         let desk = rect(wd - s(6), 0, wd, h);
-        let clock = rect(desk.left - s(82), 0, desk.left, h);
+        let bell = rect(desk.left - s(32), 0, desk.left, h);
+        let clock = rect(bell.left - s(82), 0, bell.left, h);
         let cell = s(24);
         let vol = rect(clock.left - cell, 0, clock.left, h);
         let net = rect(vol.left - cell, 0, vol.left, h);
@@ -228,7 +262,7 @@ impl Tb {
         let avail = (chev.left - start.right - s(8)).max(0);
         let n = self.groups.len().max(1) as i32;
         let task_w = s(48).min(avail / n).max(1);
-        Layout { start, tasks_x: start.right, task_w, chev, tray_x, cell, batt, net, vol, clock, desk }
+        Layout { start, tasks_x: start.right, task_w, chev, tray_x, cell, batt, net, vol, clock, bell, desk }
     }
 
     fn hit(&self, x: i32, y: i32) -> Hit {
@@ -239,6 +273,9 @@ impl Tb {
         }
         if inr(&l.desk) {
             return Hit::Desk;
+        }
+        if inr(&l.bell) {
+            return Hit::Bell;
         }
         if inr(&l.clock) {
             return Hit::Clock;
@@ -275,8 +312,15 @@ impl Tb {
 
     fn group_img(&self, g: &Group) -> Option<&Img> {
         match self.head(g) {
-            Some(t) => t.img.as_ref(),
-            None => g.pin.and_then(|p| self.pins.get(p)).and_then(|p| p.img.as_ref()),
+            Some(t) => t.img.as_deref(),
+            None => g.pin.and_then(|p| self.pins.get(p)).and_then(|p| p.img.as_deref()),
+        }
+    }
+
+    fn group_rc(&self, g: &Group) -> Option<Rc<Img>> {
+        match self.head(g) {
+            Some(t) => t.img.clone(),
+            None => g.pin.and_then(|p| self.pins.get(p)).and_then(|p| p.img.clone()),
         }
     }
 
@@ -318,6 +362,19 @@ impl Tb {
             Hit::Net => "Network".into(),
             Hit::Vol => "Volume (scroll to change)".into(),
             Hit::Clock => fmt_date(DATE_LONGDATE),
+            Hit::Bell => {
+                let n = notify::unread();
+                let what = match n {
+                    0 => "No new notifications".to_string(),
+                    1 => "1 new notification".to_string(),
+                    _ => format!("{n} new notifications"),
+                };
+                if notify::dnd() {
+                    format!("{what} (Do not disturb is on)")
+                } else {
+                    what
+                }
+            }
             Hit::Desk => "Show desktop".into(),
             Hit::None => String::new(),
         }
@@ -352,7 +409,7 @@ unsafe fn repaint(s: &Tb) {
 
 fn vis_settled(s: &Tb) -> bool {
     let l = s.layout();
-    s.vis.iter().enumerate().all(|(i, v)| {
+    s.ghosts.is_empty() && s.vis.iter().enumerate().all(|(i, v)| {
         let (x, hover, active, _) = s.vis_target(&l, i);
         v.x == x && v.grow == 1.0 && v.hover == hover && v.active == active
     })
@@ -363,6 +420,14 @@ fn step_vis(s: &mut Tb, dt: f32, snap: bool) -> bool {
     let l = s.layout();
     let targets: Vec<(f32, f32, f32, bool)> = (0..s.vis.len()).map(|i| s.vis_target(&l, i)).collect();
     let mut done = true;
+    if snap {
+        s.ghosts.clear();
+    }
+    for g in s.ghosts.iter_mut() {
+        anim::approach(&mut g.fade, 0.0, dt, 55.0, 0.03);
+    }
+    s.ghosts.retain(|g| g.fade > 0.0);
+    done &= s.ghosts.is_empty();
     for (v, (x, hover, active, follows)) in s.vis.iter_mut().zip(targets) {
         if snap {
             (v.x, v.grow, v.hover, v.active) = (x, 1.0, hover, active);
@@ -381,20 +446,32 @@ fn step_vis(s: &mut Tb, dt: f32, snap: bool) -> bool {
 }
 
 /// Keep `vis` parallel to `groups`: known buttons keep their state (and slide to their new
-/// slot), new ones start invisible in place and fade in.
+/// slot), new ones start invisible in place and fade in, and a button that is gone leaves a
+/// ghost that outlives it for a moment.
 fn sync_vis(s: &mut Tb) {
     let l = s.layout();
     let mut old = std::mem::take(&mut s.vis);
     let grow0 = if s.started { 0.0 } else { 1.0 };
-    let ids: Vec<String> = s.groups.iter().map(|g| s.group_id(g)).collect();
+    let ids: Vec<(String, Option<Rc<Img>>, bool)> = s.groups.iter().map(|g| (s.group_id(g), s.group_rc(g), !g.tasks.is_empty())).collect();
     s.vis = ids
         .into_iter()
         .enumerate()
-        .map(|(i, id)| match old.iter().position(|v| v.id == id) {
-            Some(k) => old.swap_remove(k),
-            None => Vis { id, x: (l.tasks_x + i as i32 * l.task_w) as f32, grow: grow0, hover: 0.0, active: 0.0 },
+        .map(|(i, (id, img, running))| {
+            let mut v = match old.iter().position(|v| v.id == id) {
+                Some(k) => old.swap_remove(k),
+                None => Vis { id, x: (l.tasks_x + i as i32 * l.task_w) as f32, grow: grow0, hover: 0.0, active: 0.0, img: None, running },
+            };
+            (v.img, v.running) = (img, running);
+            v
         })
         .collect();
+    if s.started && anim::enabled() {
+        s.ghosts.extend(old.into_iter().filter(|v| v.grow > 0.5).map(|v| Ghost { x: v.x, img: v.img, running: v.running, fade: 1.0 }));
+        let n = s.ghosts.len();
+        if n > 8 {
+            s.ghosts.drain(..n - 8);
+        }
+    }
 }
 
 // ---------- window list ----------
@@ -420,12 +497,26 @@ unsafe fn is_task(h: HWND, me: HWND) -> bool {
     }
     !matches!(
         class_of(h).as_str(),
-        "Progman" | "WorkerW" | "Shell_TrayWnd" | "Shell_SecondaryTrayWnd" | "GopherStart" | "GopherDesktop" | "GopherThumbs" | "GopherTrayOverflow" | "Windows.UI.Core.CoreWindow"
+        "Progman" | "WorkerW" | "Shell_TrayWnd" | "Shell_SecondaryTrayWnd" | "GopherStart" | "GopherDesktop" | "GopherThumbs" | "GopherTrayOverflow" | "GopherToast" | "GopherCenter" | "Windows.UI.Core.CoreWindow"
     )
+}
+
+/// The AUMID in a `shell:AppsFolder\<AUMID>` path (how packaged apps are named and launched).
+fn apps_folder_id(path: &str) -> Option<&str> {
+    const PRE: &str = "shell:appsfolder\\";
+    let head = path.get(..PRE.len())?;
+    if head.eq_ignore_ascii_case(PRE) {
+        path.get(PRE.len()..).filter(|id| !id.is_empty())
+    } else {
+        None
+    }
 }
 
 /// Executable / shortcut path -> bare app name ("notepad").
 fn app_name(key: &str) -> String {
+    if let Some(id) = apps_folder_id(key) {
+        return unsafe { aumid_name(id) }.unwrap_or_else(|| id.to_string());
+    }
     let f = key.rsplit('\\').next().unwrap_or(key);
     let low = f.to_ascii_lowercase();
     match [".exe", ".lnk", ".url"].iter().find(|e| low.ends_with(*e)) {
@@ -443,17 +534,28 @@ fn icon_px(hwnd: HWND) -> i32 {
 /// then the other running applications in session order.
 fn rebuild_groups(s: &mut Tb) {
     let mut groups: Vec<Group> = s.pins.iter().enumerate().map(|(i, p)| Group { key: p.key.clone(), tasks: Vec::new(), pin: Some(i) }).collect();
-    let mut order = std::mem::take(&mut s.order);
-    order.retain(|k| s.tasks.iter().any(|t| &t.key == k) && !groups.iter().any(|g| &g.key == k));
+    // A window belongs to a pin by its executable or, for packaged apps and shortcuts that
+    // carry one, by its AppUserModelID.
+    let mut taken = vec![false; s.tasks.len()];
     for (i, t) in s.tasks.iter().enumerate() {
-        if let Some(g) = groups.iter_mut().find(|g| !g.key.is_empty() && g.key == t.key) {
+        let hit = groups.iter_mut().find(|g| {
+            (!g.key.is_empty() && g.key == t.key) || g.pin.and_then(|p| s.pins.get(p)).is_some_and(|p| !p.aumid.is_empty() && p.aumid.eq_ignore_ascii_case(&t.aumid))
+        });
+        if let (Some(g), Some(tk)) = (hit, taken.get_mut(i)) {
             g.tasks.push(i);
-        } else if !order.contains(&t.key) {
+            *tk = true;
+        }
+    }
+    let free = |k: &String| s.tasks.iter().zip(&taken).filter(|(t, tk)| !**tk && &t.key == k).count();
+    let mut order = std::mem::take(&mut s.order);
+    order.retain(|k| free(k) > 0);
+    for (t, tk) in s.tasks.iter().zip(&taken) {
+        if !*tk && !order.contains(&t.key) {
             order.push(t.key.clone());
         }
     }
     for k in &order {
-        let tasks = s.tasks.iter().enumerate().filter(|(_, t)| &t.key == k).map(|(i, _)| i).collect();
+        let tasks = s.tasks.iter().enumerate().zip(&taken).filter(|((_, t), tk)| !**tk && &t.key == k).map(|((i, _), _)| i).collect();
         groups.push(Group { key: k.clone(), tasks, pin: None });
     }
     s.order = order;
@@ -466,15 +568,20 @@ fn rebuild_groups(s: &mut Tb) {
 const PINS_KEY: &str = "Software\\Gopher\\Taskbar";
 
 unsafe fn make_pin(path: &str, size: i32) -> Pin {
+    if let Some(id) = apps_folder_id(path) {
+        // A packaged app pinned from its running window.
+        let img = Img::from_aumid(id, size).or_else(|| unsafe { Img::from_file(path, size) });
+        return Pin { path: path.to_string(), key: String::new(), aumid: id.to_string(), img: img.map(Rc::new) };
+    }
     let low = path.to_lowercase();
-    let key = if low.ends_with(".lnk") {
-        lnk_info(path).map(|(target, _, _)| target.to_lowercase()).unwrap_or_default()
+    let (key, aumid) = if low.ends_with(".lnk") {
+        (lnk_info(path).map(|(target, _, _)| target.to_lowercase()).unwrap_or_default(), lnk_aumid(path).unwrap_or_default())
     } else if low.ends_with(".exe") {
-        low
+        (low, String::new())
     } else {
-        String::new()
+        (String::new(), String::new())
     };
-    Pin { path: path.to_string(), key, img: Img::from_file(path, size) }
+    Pin { path: path.to_string(), key, aumid, img: Img::from_file(path, size).map(Rc::new) }
 }
 
 /// The saved list, or None when nothing was ever saved.
@@ -522,7 +629,7 @@ unsafe fn load_pins(s: &mut Tb) {
         v
     });
     let size = icon_px(s.hwnd);
-    s.pins = paths.iter().filter(|p| std::path::Path::new(p.as_str()).exists()).map(|p| unsafe { make_pin(p, size) }).collect();
+    s.pins = paths.iter().filter(|p| apps_folder_id(p).is_some() || std::path::Path::new(p.as_str()).exists()).map(|p| unsafe { make_pin(p, size) }).collect();
     if first_run {
         save_pins(s);
     }
@@ -532,7 +639,7 @@ unsafe fn load_pins(s: &mut Tb) {
 pub unsafe fn pin_path(path: &str) {
     let Some(s) = try_st() else { return };
     let pin = make_pin(path, icon_px(s.hwnd));
-    if s.pins.iter().any(|p| p.path.eq_ignore_ascii_case(path) || (!pin.key.is_empty() && p.key == pin.key)) {
+    if s.pins.iter().any(|p| p.path.eq_ignore_ascii_case(path) || (!pin.key.is_empty() && p.key == pin.key) || (!pin.aumid.is_empty() && p.aumid.eq_ignore_ascii_case(&pin.aumid))) {
         return;
     }
     s.pins.push(pin);
@@ -563,10 +670,12 @@ unsafe fn new_instance(s: &Tb, i: usize) {
 unsafe fn rebuild_icons(s: &mut Tb) {
     let size = icon_px(s.hwnd);
     for t in s.tasks.iter_mut() {
-        (t.img, t.raw) = Img::for_window(t.hwnd, &t.key, size);
+        let (img, raw) = Img::for_window(t.hwnd, &t.key, size);
+        (t.img, t.raw) = (img.map(Rc::new), raw);
     }
     for p in s.pins.iter_mut() {
-        p.img = Img::from_file(&p.path, size);
+        let img = apps_folder_id(&p.path).and_then(|id| unsafe { Img::from_aumid(id, size) });
+        p.img = img.or_else(|| unsafe { Img::from_file(&p.path, size) }).map(Rc::new);
     }
 }
 
@@ -589,9 +698,13 @@ unsafe fn update_battery(s: &mut Tb) {
 }
 
 unsafe fn new_task(s: &Tb, h: HWND) -> Task {
-    let key = exe_of(h);
-    let (img, raw) = Img::for_window(h, &key, icon_px(s.hwnd));
-    Task { hwnd: h, raw, img, key }
+    let exe = exe_of(h);
+    let aumid = aumid_of(h).unwrap_or_default();
+    let (img, raw) = Img::for_window(h, &exe, icon_px(s.hwnd));
+    // Every packaged app's window belongs to ApplicationFrameHost: the AUMID tells them apart
+    // (and is what starts another instance).
+    let key = if !aumid.is_empty() && class_of(h) == "ApplicationFrameWindow" { format!("shell:AppsFolder\\{aumid}") } else { exe };
+    Task { hwnd: h, raw, img: img.map(Rc::new), key, aumid }
 }
 
 /// Add one window to the list if it belongs there. Returns true if it was added.
@@ -619,16 +732,27 @@ unsafe fn remove_task(s: &mut Tb, h: HWND) -> bool {
 /// HSHELL_REDRAW: title or icon of one window changed. Touches only that task.
 unsafe fn redraw_task(s: &mut Tb, h: HWND) -> bool {
     let me = s.hwnd;
-    let Some(t) = s.tasks.iter_mut().find(|t| t.hwnd == h) else { return add_task(s, h) };
+    let Some(i) = s.tasks.iter().position(|t| t.hwnd == h) else { return add_task(s, h) };
     if !is_task(h, me) {
         return remove_task(s, h);
     }
+    // A packaged app's frame can appear before it knows which app it hosts: identify it now.
+    if s.tasks.get(i).is_some_and(|t| t.aumid.is_empty()) && class_of(h) == "ApplicationFrameWindow" && aumid_of(h).is_some() {
+        let t = new_task(s, h);
+        if let Some(slot) = s.tasks.get_mut(i) {
+            *slot = t;
+        }
+        rebuild_groups(s);
+        return true;
+    }
+    let Some(t) = s.tasks.get_mut(i) else { return false };
     // Re-render only when the window now offers a different icon (this also replaces a
     // fallback picture once the window provides its own).
     if icons::window_hicon(h) == t.raw {
         return false;
     }
-    (t.img, t.raw) = Img::for_window(h, &t.key, icon_px(me));
+    let (img, raw) = Img::for_window(h, &t.key, icon_px(me));
+    (t.img, t.raw) = (img.map(Rc::new), raw);
     true
 }
 
@@ -667,7 +791,7 @@ unsafe fn sync_all(s: &mut Tb) -> bool {
 
 /// Is a fullscreen application (game, video) in front on our monitor?
 unsafe fn fullscreen_now(s: &Tb, fg: HWND) -> bool {
-    if fg.is_invalid() || fg == s.hwnd || matches!(class_of(fg).as_str(), "Progman" | "WorkerW" | "GopherDesktop" | "GopherStart" | "GopherThumbs" | "GopherTrayOverflow") {
+    if fg.is_invalid() || fg == s.hwnd || matches!(class_of(fg).as_str(), "Progman" | "WorkerW" | "GopherDesktop" | "GopherStart" | "GopherThumbs" | "GopherTrayOverflow" | "GopherToast" | "GopherCenter") {
         return false;
     }
     let mon = MonitorFromWindow(s.hwnd, MONITOR_DEFAULTTOPRIMARY);
@@ -693,6 +817,10 @@ unsafe fn check_fullscreen(s: &mut Tb) {
         return;
     }
     s.fullscreen = fs;
+    notify::on_fullscreen(fs); // no popups over a game; the toast listener stops looking
+    if fs {
+        center::hide();
+    }
     let z = if fs { HWND_BOTTOM } else { HWND_TOPMOST };
     let _ = SetWindowPos(s.hwnd, Some(z), 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
     if fs {
@@ -786,6 +914,46 @@ unsafe fn activate_window(s: &mut Tb, h: HWND) {
         let _ = PostMessageW(Some(h), WM_SYSCOMMAND, WPARAM(SC_MINIMIZE as usize), LPARAM(0));
     } else {
         show_window(h);
+    }
+}
+
+/// Bring a running application (known by its AppUserModelID) to the front. False if it has no
+/// window on the bar.
+pub unsafe fn show_app(aumid: &str) -> bool {
+    let Some(s) = try_st() else { return false };
+    let Some(h) = s.tasks.iter().find(|t| !t.aumid.is_empty() && t.aumid.eq_ignore_ascii_case(aumid)).map(|t| t.hwnd) else { return false };
+    show_window(h);
+    true
+}
+
+/// Where a flyout ("calendar", "volume", "network") anchors: the right edge of its item on
+/// the bar and the bar's top edge, in screen coordinates.
+pub unsafe fn flyout_anchor(kind: &str) -> (i32, i32) {
+    let Some(s) = try_st() else { return (0, 0) };
+    let l = s.layout();
+    let mut wr = RECT::default();
+    let _ = GetWindowRect(s.hwnd, &mut wr);
+    let r = match kind {
+        "calendar" => l.desk,
+        "volume" => l.vol,
+        _ => l.net,
+    };
+    ((wr.left + r.right).min(wr.right), wr.top)
+}
+
+/// Right click on the notification button.
+unsafe fn bell_menu(s: &mut Tb) {
+    let mut wr = RECT::default();
+    let _ = GetWindowRect(s.hwnd, &mut wr);
+    let dnd = notify::dnd();
+    let items = [(1, if dnd { "Turn off Do not disturb" } else { "Turn on Do not disturb" }), (2, "Clear all notifications"), (0, "-"), (3, "Notification settings")];
+    match popup(s.hwnd, &items, wr.left + s.layout().bell.left, wr.top, TPM_BOTTOMALIGN) {
+        1 => notify::set_dnd(!dnd),
+        2 => notify::clear_all(),
+        3 => {
+            gcore::open("ms-settings:notifications");
+        }
+        _ => {}
     }
 }
 
@@ -939,6 +1107,10 @@ unsafe fn on_hotkey(s: &mut Tb, id: i32) {
         HK_SETTINGS => {
             gcore::open("ms-settings:");
         }
+        HK_CENTER => center::toggle(),
+        HK_ESC => {
+            let _ = PostMessageW(Some(s.hwnd), WM_ESCKEY, WPARAM(0), LPARAM(0));
+        }
         HK_WINX => {
             let mut wr = RECT::default();
             let _ = GetWindowRect(s.hwnd, &mut wr);
@@ -1065,6 +1237,21 @@ unsafe fn paint(s: &mut Tb) {
     let isz = icon_px(hw).min(l.task_w - sx(4)).max(8);
     let saved = SaveDC(dc);
     IntersectClipRect(dc, l.tasks_x, 0, l.chev.left, h);
+    // Ghosts of closed applications, under the live buttons.
+    for g in &s.ghosts {
+        let k = g.fade.clamp(0.0, 1.0);
+        let x = g.x.round() as i32;
+        let sz = ((isz as f32) * (0.5 + 0.5 * k)).round() as i32;
+        if let Some(img) = &g.img {
+            img.draw_alpha(dc, x + (l.task_w - sz) / 2, (h - sz) / 2 - sx(1), sz, (k * 255.0) as u8);
+        }
+        if g.running {
+            // Its underline collapses towards the centre.
+            let half = ((l.task_w / 2 - sx(6)) as f32 * k) as i32;
+            let c = x + l.task_w / 2;
+            fill(dc, &rect(c - half, h - sx(2), c + half, h), gcore::blend(BG, accent_hi, (k * 255.0) as u32));
+        }
+    }
     let dragged = if s.bdragging { s.bdrag.map(|(k, _)| k) } else { None };
     let pressed = if s.bdragging { None } else { s.bdrag.map(|(k, _)| k) };
     // The dragged button is painted last, on top of the ones it passes over.
@@ -1161,6 +1348,27 @@ unsafe fn paint(s: &mut Tb) {
     let mid = h / 2;
     text(dc, &s.clock_t, &rect(l.clock.left, 0, l.clock.right, mid + sx(1)), FG, DT_CENTER | DT_BOTTOM | DT_SINGLELINE);
     text(dc, &s.clock_d, &rect(l.clock.left, mid, l.clock.right, h), FG, DT_CENTER | DT_TOP | DT_SINGLELINE);
+
+    // Notification center button: a count badge while there is something new.
+    SelectObject(dc, s.f_glyph.into());
+    if s.hover == Hit::Bell || center::is_open() {
+        fill(dc, &l.bell, BG_HOVER);
+    }
+    let unread = notify::unread();
+    let glyph = if unread > 0 { "\u{E7E7}" } else { "\u{E91C}" };
+    text(dc, glyph, &l.bell, if notify::dnd() && unread == 0 { FG_DIM } else { FG }, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
+    if unread > 0 {
+        let d = sx(13);
+        let b = rect(l.bell.right - d - sx(2), h / 2, l.bell.right - sx(2), h / 2 + d);
+        SelectObject(dc, GetStockObject(DC_BRUSH));
+        let pen = SelectObject(dc, GetStockObject(NULL_PEN));
+        SetDCBrushColor(dc, accent);
+        let _ = Ellipse(dc, b.left, b.top, b.right + 1, b.bottom + 1);
+        SelectObject(dc, pen);
+        SelectObject(dc, s.f_badge.into());
+        let n = if unread > 9 { "9+".to_string() } else { unread.to_string() };
+        text(dc, &n, &b, FG, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
+    }
     SelectObject(dc, old);
 
     // Show-desktop sliver.
@@ -1223,6 +1431,10 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
     let Some(s) = try_st() else { return DefWindowProcW(hwnd, msg, wp, lp) };
     if msg == s.shellhook && msg != 0 {
         on_shellhook(s, wp.0 as u32 & 0x7fff, lp);
+        return LRESULT(0);
+    }
+    if msg == s.centermsg && msg != 0 {
+        center::toggle();
         return LRESULT(0);
     }
     if msg == s.exitmsg && msg != 0 {
@@ -1478,18 +1690,17 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                     gcore::open("ms-settings:batterysaver");
                 }
                 (Hit::Desk, WM_LBUTTONUP) => toggle_desktop(),
+                (Hit::Bell, WM_LBUTTONUP) => center::toggle(),
+                (Hit::Bell, WM_RBUTTONUP) => bell_menu(s),
                 (Hit::Clock | Hit::Vol | Hit::Net, WM_LBUTTONUP) => {
                     // Flyouts anchor to the right edge of the clicked item, on top of the bar.
-                    let l = s.layout();
-                    let mut wr = RECT::default();
-                    let _ = GetWindowRect(hwnd, &mut wr);
-                    let (kind, r) = match hit {
-                        Hit::Clock => ("calendar", l.desk),
-                        Hit::Vol => ("volume", l.vol),
-                        _ => ("network", l.net),
+                    let kind = match hit {
+                        Hit::Clock => "calendar",
+                        Hit::Vol => "volume",
+                        _ => "network",
                     };
-                    let ax = (wr.left + r.right).min(wr.right);
-                    if !flyout(kind, ax, wr.top) {
+                    let (ax, ay) = flyout_anchor(kind);
+                    if !flyout(kind, ax, ay) {
                         match hit {
                             Hit::Clock => gcore::shell_exec("open", "control.exe", "timedate.cpl", ""),
                             Hit::Vol => gcore::shell_exec("open", "sndvol.exe", &format!("-f {}", (p.x as u16 as u32) | ((p.y as u16 as u32) << 16)), ""),
@@ -1528,7 +1739,23 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
             }
             LRESULT(0)
         }
+        WM_TOASTS => {
+            notify::on_toasts(lp, s.shell_mode);
+            LRESULT(0)
+        }
         WM_COPYDATA => {
+            if let Some(cds) = (lp.0 as *const gcore::windows::Win32::System::DataExchange::COPYDATASTRUCT).as_ref() {
+                if cds.dwData == NOTIFY_TEST {
+                    // `gshell --notify-test`: "title\0text\0" in UTF-16.
+                    if !cds.lpData.is_null() && (2..=8192).contains(&cds.cbData) && cds.lpData as usize % 2 == 0 {
+                        let wide = std::slice::from_raw_parts(cds.lpData as *const u16, cds.cbData as usize / 2);
+                        let mut parts = wide.split(|c| *c == 0).map(String::from_utf16_lossy);
+                        let (title, body) = (parts.next().unwrap_or_default(), parts.next().unwrap_or_default());
+                        notify::test(&title, &body);
+                    }
+                    return LRESULT(1);
+                }
+            }
             let (r, changed) = tray::on_copydata(&mut s.tray, lp);
             if changed {
                 tray_changed(s);
@@ -1569,6 +1796,8 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
             desktop::on_display_change();
             thumbs::hide();
             overflow::hide();
+            center::hide();
+            notify::hide_all();
             // A game switching resolution is resized a moment later: never decide "not
             // fullscreen any more" right now (that would raise the bar over the game).
             if !s.fullscreen {
@@ -1656,7 +1885,7 @@ pub unsafe fn create(shell_mode: bool) -> HWND {
     let hwnd = gcore::create_window(class, TITLE, WS_POPUP | WS_CLIPCHILDREN, WS_EX_TOOLWINDOW | WS_EX_TOPMOST | WS_EX_NOACTIVATE, rect(0, 0, 100, 40), None);
 
     let tip = make_tooltip(hwnd);
-    let (hook, exit) = (w("SHELLHOOK"), w(EXIT_MSG));
+    let (hook, exit, cmsg) = (w("SHELLHOOK"), w(EXIT_MSG), w(CENTER_MSG));
     *std::ptr::addr_of_mut!(TB) = Some(Tb {
         hwnd,
         shell_mode,
@@ -1668,6 +1897,7 @@ pub unsafe fn create(shell_mode: bool) -> HWND {
         bdragging: false,
         bdrag_x: 0,
         vis: Vec::new(),
+        ghosts: Vec::new(),
         anim_on: std::cell::Cell::new(false),
         anim_t: std::cell::Cell::new(0),
         started: false,
@@ -1681,10 +1911,12 @@ pub unsafe fn create(shell_mode: bool) -> HWND {
         f_text: gcore::font(sc(hwnd, 12), 400, gcore::UI_FACE),
         f_glyph: gcore::font(sc(hwnd, 16), 400, gcore::ICON_FACE),
         f_small: gcore::font(sc(hwnd, 10), 400, gcore::ICON_FACE),
+        f_badge: gcore::font(sc(hwnd, 10), 700, gcore::UI_FACE),
         tip,
         tipbuf: Vec::new(),
         shellhook: RegisterWindowMessageW(pcw(&hook)),
         exitmsg: RegisterWindowMessageW(pcw(&exit)),
+        centermsg: RegisterWindowMessageW(pcw(&cmsg)),
         min_all: Vec::new(),
         tracking: false,
         poll_on: false,
@@ -1719,6 +1951,7 @@ pub unsafe fn create(shell_mode: bool) -> HWND {
             (HK_MIN, b'M' as u32),
             (HK_SETTINGS, b'I' as u32),
             (HK_WINX, b'X' as u32),
+            (HK_CENTER, b'A' as u32),
             (HK_UP, VK_UP.0 as u32),
             (HK_DOWN, VK_DOWN.0 as u32),
             (HK_LEFT, VK_LEFT.0 as u32),
@@ -1733,4 +1966,18 @@ pub unsafe fn create(shell_mode: bool) -> HWND {
         let _ = RegisterHotKey(Some(hwnd), HK_SNAP_REGION, MOD_WIN | MOD_SHIFT | MOD_NOREPEAT, b'S' as u32);
     }
     hwnd
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn apps_folder_paths() {
+        assert_eq!(apps_folder_id(r"shell:AppsFolder\Contoso.App_abc!App"), Some("Contoso.App_abc!App"));
+        assert_eq!(apps_folder_id(r"SHELL:appsfolder\x"), Some("x"));
+        assert_eq!(apps_folder_id(r"shell:AppsFolder\"), None);
+        assert_eq!(apps_folder_id(r"c:\windows\notepad.exe"), None);
+        assert_eq!(apps_folder_id(""), None);
+    }
 }

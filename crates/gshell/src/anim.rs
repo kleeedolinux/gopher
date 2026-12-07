@@ -37,8 +37,8 @@ pub fn approach(cur: &mut f32, target: f32, dt_ms: f32, tau_ms: f32, eps: f32) -
     false
 }
 
-/// Fade + slide for a layered popup window (WS_EX_LAYERED): slides up while fading in,
-/// fades out on close.
+/// Fade + slide for a layered popup window (WS_EX_LAYERED): slides in (up by default) while
+/// fading in, fades out on close.
 pub struct Fade {
     hwnd: HWND,
     t0: u32,
@@ -50,18 +50,29 @@ pub struct Fade {
     from: f32,
     x: i32,
     y: i32,
+    /// Slide vector at 96 dpi: where the window starts relative to its final place.
+    sx: f32,
+    sy: f32,
 }
 
 impl Fade {
     pub unsafe fn new(hwnd: HWND) -> Fade {
         let _ = SetLayeredWindowAttributes(hwnd, COLORREF(0), 255, LWA_ALPHA);
-        Fade { hwnd, t0: 0, dur: 1, showing: false, running: false, cur: 1.0, from: 1.0, x: 0, y: 0 }
+        Fade { hwnd, t0: 0, dur: 1, showing: false, running: false, cur: 1.0, from: 1.0, x: 0, y: 0, sx: 0.0, sy: SLIDE }
+    }
+
+    /// Slide in from another direction / distance than the default (12 px from below).
+    pub fn slide(mut self, sx: f32, sy: f32) -> Fade {
+        self.sx = sx;
+        self.sy = sy;
+        self
     }
 
     unsafe fn apply(&self) {
         let _ = SetLayeredWindowAttributes(self.hwnd, COLORREF(0), (self.cur * 255.0) as u8, LWA_ALPHA);
-        let dy = ((1.0 - self.cur) * SLIDE * gcore::dpi(self.hwnd) as f32 / 96.0) as i32;
-        let _ = SetWindowPos(self.hwnd, None, self.x, self.y + dy, 0, 0, SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE);
+        let k = (1.0 - self.cur) * gcore::dpi(self.hwnd) as f32 / 96.0;
+        let (dx, dy) = ((k * self.sx) as i32, (k * self.sy) as i32);
+        let _ = SetWindowPos(self.hwnd, None, self.x + dx, self.y + dy, 0, 0, SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE);
     }
 
     /// Stop any running animation, leaving the window fully opaque.

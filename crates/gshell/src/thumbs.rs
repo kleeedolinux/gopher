@@ -12,7 +12,6 @@ use gcore::windows::Win32::UI::Controls::WM_MOUSELEAVE;
 use gcore::windows::Win32::UI::Input::KeyboardAndMouse::{TrackMouseEvent, TME_LEAVE, TRACKMOUSEEVENT};
 use gcore::windows::Win32::UI::WindowsAndMessaging::*;
 use gcore::{fill, rect, sc, text, Paint};
-use std::sync::atomic::Ordering;
 
 struct Card {
     hwnd: HWND,
@@ -173,7 +172,7 @@ pub unsafe fn show(anchor: usize, cx: i32, bottom: i32, cards: Vec<(HWND, String
     s.bottom = bottom;
     s.hover = None;
     s.hover_x = false;
-    crate::FLYOUT_OPEN.store(true, Ordering::Relaxed);
+    crate::set_flyout_open(true);
     arrange(s);
     taskbar::refresh_bar();
 }
@@ -193,7 +192,7 @@ pub fn hide() {
         return;
     }
     unsafe {
-        crate::FLYOUT_OPEN.store(false, Ordering::Relaxed);
+        crate::set_flyout_open(false);
         taskbar::leave_timer(false);
         if s.fade.hide() {
             finish_hide(s); // no animation: gone at once
@@ -211,7 +210,7 @@ pub fn remove(h: HWND) {
         drop_thumb(&mut c);
         s.hover = None;
         if s.cards.is_empty() {
-            crate::FLYOUT_OPEN.store(false, Ordering::Relaxed);
+            crate::set_flyout_open(false);
             taskbar::leave_timer(false);
             s.fade.cancel();
             finish_hide(s);

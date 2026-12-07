@@ -16,7 +16,7 @@ from PIL import Image, ImageDraw
 
 BLACK, AMBER, WHITE = "#0E0F11", "#F5A524", "#F4F1EA"
 SIZES = [16, 20, 24, 32, 40, 48, 64, 256]
-APPS = ["gshell", "gfiles", "gview", "gnote", "gtask", "gsnap", "gflyout", "gplay"]
+APPS = ["gshell", "gfiles", "gview", "gnote", "gtask", "gsnap", "gflyout", "gplay", "gpaint"]
 HERE = os.path.dirname(os.path.abspath(__file__))
 
 # ---- primitives -----------------------------------------------------------
@@ -106,6 +106,13 @@ def glyph(app, b=1.0):
         return prims
     if app == "gplay":
         return [("poly", [(92, 68), (192, 128), (92, 188)], AMBER, 18)]
+    if app == "gpaint":
+        # paint brush: amber handle, white bristles with a drop-shaped tip
+        w = 30 * (1 + (b - 1) * 0.5)
+        return [
+            ("line", [(196, 60), (136, 120)], w, AMBER, False),
+            ("poly", [(112, 116), (140, 144), (104, 184), (62, 196), (72, 152)], WHITE, 18),
+        ]
     raise KeyError(app)
 
 
@@ -265,13 +272,18 @@ def sheet(path, rendered):
 
 
 def main():
+    # Usage: make_icons.py [app ...] [sheet.png]   (no app names = regenerate every icon)
+    only = [a for a in sys.argv[1:] if a in APPS]
+    sheets = [a for a in sys.argv[1:] if a not in APPS]
     rendered = {}
     for app in APPS:
-        write_svg(app)
         rendered[app] = {s: render(app, s) for s in SIZES}
+        if only and app not in only:
+            continue
+        write_svg(app)
         write_ico(app, [rendered[app][s] for s in SIZES])
-    if len(sys.argv) > 1:
-        sheet(sys.argv[1], rendered)
+    if sheets:
+        sheet(sheets[0], rendered)
 
 
 if __name__ == "__main__":

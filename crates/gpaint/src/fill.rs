@@ -97,7 +97,7 @@ pub fn ellipse_mask(w: i32, h: i32, x0: f32, y0: f32, x1: f32, y1: f32) -> Optio
     if a <= 0.0 || b <= 0.0 {
         return Some(m);
     }
-    let r = Rect::from_f(x0, y0, x1, y1, 1.0).intersect(m.rect());
+    let r = Rect::from_f(x0, y0, x1, y1, 0.0).intersect(m.rect());
     for y in r.y0..r.y1 {
         let row = m.row_mut(y);
         for x in r.x0..r.x1 {
