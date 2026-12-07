@@ -1,0 +1,75 @@
+name: release
+
+# Push a tag like v0.1.0 to build every app and publish a GitHub release.
+on:
+  push:
+    tags: ["v*"]
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Tag to release (e.g. v0.1.0). Leave empty to only build."
+        required: false
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    runs-on: windows-latest
+    env:
+      GH_TOKEN: ${{ github.token }}
+      TAG: ${{ github.event.inputs.tag || (github.ref_type == 'tag' && github.ref_name) || '' }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Rust target
+        run: rustup target add x86_64-pc-windows-gnullvm
+
+      # The suite links with the all-LLVM MinGW toolchain (clang + lld + llvm-dlltool + windres).
+      - name: llvm-mingw
+        shell: pwsh
+        run: |
+          gh release download --repo mstorsjo/llvm-mingw --pattern "llvm-mingw-*-ucrt-x86_64.zip" --dir "$env:RUNNER_TEMP"
+          $zip = Get-ChildItem "$env:RUNNER_TEMP\llvm-mingw-*-ucrt-x86_64.zip" | Select-Object -First 1
+          Expand-Archive $zip.FullName -DestinationPath "$env:RUNNER_TEMP\mingw"
+          $bin = (Get-ChildItem "$env:RUNNER_TEMP\mingw" -Directory | Select-Object -First 1).FullName + "\bin"
+          $fwd = $bin -replace '\\', '/'
+          "$bin" | Out-File -Append -Encoding utf8 $env:GITHUB_PATH
+          # Override the machine-specific paths in .cargo/config.toml.
+          "CARGO_TARGET_X86_64_PC_WINDOWS_GNULLVM_LINKER=$fwd/x86_64-w64-mingw32-clang.exe" | Out-File -Append -Encoding utf8 $env:GITHUB_ENV
+          "CARGO_TARGET_X86_64_PC_WINDOWS_GNULLVM_RUSTFLAGS=-Cdlltool=$fwd/llvm-dlltool.exe -Ctarget-feature=+crt-static" | Out-File -Append -Encoding utf8 $env:GITHUB_ENV
+          "GOPHER_WINDRES=$fwd/x86_64-w64-mingw32-windres.exe" | Out-File -Append -Encoding utf8 $env:GITHUB_ENV
+
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Build
+        run: cargo build --release --workspace
+
+      - name: Test
+        run: cargo test --release --workspace
+
+      - name: Package
+        shell: pwsh
+        run: |
+          $out = "dist\Gopher"
+          New-Item -ItemType Directory -Force $out | Out-Null
+          Copy-Item target\x86_64-pc-windows-gnullvm\release\*.exe $out
+          Copy-Item install.ps1, README.md $out
+          Get-ChildItem $out | Format-Table Name, Length
+          Compress-Archive -Path "$out\*" -DestinationPath dist\gopher-windows-x64.zip
+          (Get-FileHash dist\gopher-windows-x64.zip -Algorithm SHA256).Hash.ToLower() + "  gopher-windows-x64.zip" | Out-File -Encoding ascii dist\gopher-windows-x64.zip.sha256
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: gopher-windows-x64
+          path: dist/gopher-windows-x64.zip
+
+      - name: Publish release
+        if: env.TAG != ''
+        shell: pwsh
+        run: |
+          gh release view $env:TAG *> $null
+          if ($LASTEXITCODE -ne 0) {
+            gh release create $env:TAG --title "Gopher $env:TAG" --generate-notes
+          }
+          gh release upload $env:TAG dist\gopher-windows-x64.zip dist\gopher-windows-x64.zip.sha256 install.ps1 --clobber

@@ -7,6 +7,31 @@
   Same look. None of the weight.
 </p>
 
+<p align="center">
+  <a href="https://github.com/kleeedolinux/gopher/releases/latest"><img alt="release" src="https://img.shields.io/github/v/release/kleeedolinux/gopher?color=F5A524&labelColor=0E0F11"></a>
+  <a href="https://github.com/kleeedolinux/gopher/actions/workflows/release.yml"><img alt="build" src="https://img.shields.io/github/actions/workflow/status/kleeedolinux/gopher/release.yml?color=F5A524&labelColor=0E0F11"></a>
+  <img alt="platform" src="https://img.shields.io/badge/Windows%2010%2F11-x64-F5A524?labelColor=0E0F11">
+</p>
+
+## Install
+
+Open PowerShell and paste:
+
+```powershell
+irm https://raw.githubusercontent.com/kleeedolinux/gopher/main/install.ps1 | iex
+```
+
+It downloads the latest release, checks its SHA-256, puts everything in `%LOCALAPPDATA%\Gopher`,
+adds the apps to your Start menu and makes Gopher your shell. Sign out and back in, and Explorer
+is gone. No admin rights, nothing outside your user profile.
+
+| I want to... | Run |
+|---|---|
+| keep Explorer and only try the apps and the bar | `& ([scriptblock]::Create((irm https://raw.githubusercontent.com/kleeedolinux/gopher/main/install.ps1))) -NoShell` |
+| go back to Explorer | `gshell.exe --uninstall`, then sign out |
+| remove everything | the same line as above with `-Uninstall` |
+| recover from an empty screen | `Ctrl+Shift+Esc` > *File* > *Run new task* > `explorer.exe` |
+
 ---
 
 ## Why
@@ -45,7 +70,7 @@ minute.
 
 | App | Replaces | State |
 |---|---|---|
-| `gshell` | taskbar, Start menu, desktop, tray, notifications, Win-key shortcuts | daily-usable in test mode; logon-shell mode written, not battle-tested |
+| `gshell` | taskbar, Start menu, desktop, tray, notifications, Win-key shortcuts | runs as the real shell on the development machine; young, expect bugs |
 | `gfiles` | File Explorer | works |
 | `gview` | Photos | works |
 | `gnote` | Notepad | works |
@@ -117,29 +142,33 @@ cargo build --release
 ```
 
 `.cargo/config.toml` points at the linker and `dlltool` of an llvm-mingw install. Change the two
-paths there to wherever yours lives. Binaries end up in
+paths there to wherever yours lives, or override them with the environment variables the release
+workflow uses. Binaries end up in
 `target/x86_64-pc-windows-gnullvm/release/`. Keep them in one folder: the apps find each other
 as siblings.
 
 `main` moves fast. If a crate that is marked "in progress" above does not compile, build the
 others with `cargo build --release -p gshell -p gview ...`.
 
-## Try it
+## Two ways to run it
 
-Run `gshell.exe` while Explorer is still running. Gopher notices, goes into test mode and draws
-its taskbar over Explorer's. Nothing is changed on the system. `gshell.exe --exit` stops it.
+**As your shell** (what the installer sets up): Gopher owns the taskbar, the desktop, the tray,
+the Win key and your startup programs. `explorer.exe` is not started at all.
 
-## Make it your shell
+**On top of Explorer** (test mode): run `gshell.exe` while Explorer is running. Gopher notices
+and only draws its taskbar over Explorer's; nothing on the system changes. `gshell.exe --exit`
+stops it. A Gopher started this way does not take the Win key; that needs shell mode.
 
 ```
-gshell.exe --install     # sets the per-user Winlogon Shell value, then sign out and in
-gshell.exe --uninstall   # gives the session back to Explorer
+gshell.exe --install     # make Gopher the shell for this user, then sign out and in
+gshell.exe --uninstall   # give the session back to Explorer
+gshell.exe --exit        # stop a running Gopher
 ```
 
-Per user, no admin rights, no system files touched. If something goes wrong:
-`Ctrl+Shift+Esc`, then *File > Run new task > explorer.exe*.
+## Releases
 
-Logon-shell mode is new code that has not run on a real session yet. Try test mode first.
+Pushing a tag like `v0.1.0` runs `.github/workflows/release.yml`: it builds and tests every
+app on a clean Windows runner and publishes `gopher-windows-x64.zip` with its checksum.
 
 ## Layout
 
