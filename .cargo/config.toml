@@ -1,0 +1,9 @@
+# Build with the all-LLVM MinGW toolchain (clang + lld + llvm-dlltool).
+# The plain GNU target cannot be used here: the windows crates need raw-dylib import libs,
+# the bundled GNU dlltool has no assembler, and llvm-dlltool output crashes when linked by GNU ld.
+[build]
+target = "x86_64-pc-windows-gnullvm"
+
+[target.x86_64-pc-windows-gnullvm]
+linker = "D:/tools/llvm-mingw-20261104-ucrt-x86_64/bin/x86_64-w64-mingw32-clang.exe"
+rustflags = ["-Cdlltool=D:/tools/llvm-mingw-20261104-ucrt-x86_64/bin/dlltool.exe", "-Ctarget-feature=+crt-static"]

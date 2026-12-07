@@ -1,0 +1,23 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1200 360" width="1200" height="360">
+  <defs>
+    <linearGradient id="bg" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0" stop-color="#0E0F11"/>
+      <stop offset="1" stop-color="#1A1410"/>
+    </linearGradient>
+  </defs>
+  <rect width="1200" height="360" rx="28" fill="url(#bg)"/>
+  <!-- tunnels -->
+  <g fill="none" stroke="#F5A524" stroke-opacity=".13" stroke-width="26" stroke-linecap="round">
+    <path d="M760 400c40-120 150-90 190-170s120-60 300-110"/>
+    <path d="M900 420c30-80 120-70 170-120s80-40 160-50"/>
+  </g>
+  <g transform="translate(84 92) scale(.69)">
+    <rect width="256" height="256" rx="56" fill="#15171A" stroke="#2A2D33" stroke-width="3"/>
+    <path d="M190 92a74 74 0 1 0 12 58h-66" fill="none" stroke="#F5A524" stroke-width="30" stroke-linecap="round" stroke-linejoin="round"/>
+    <rect x="112" y="150" width="18" height="34" rx="5" fill="#F4F1EA"/>
+    <rect x="134" y="150" width="18" height="34" rx="5" fill="#F4F1EA"/>
+  </g>
+  <text x="312" y="168" font-family="Segoe UI, Inter, Helvetica, Arial, sans-serif" font-size="92" font-weight="800" fill="#F4F1EA" letter-spacing="-3">gopher</text>
+  <text x="316" y="222" font-family="Segoe UI, Inter, Helvetica, Arial, sans-serif" font-size="30" font-weight="600" fill="#F5A524">Replace the shit Windows Explorer.</text>
+  <text x="316" y="266" font-family="Consolas, Menlo, monospace" font-size="20" fill="#9AA0A6">a Windows 10 shell in Rust · 4 MB instead of 500 · zero idle CPU</text>
+</svg>
