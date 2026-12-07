@@ -46,14 +46,14 @@ minute.
 | App | Replaces | State |
 |---|---|---|
 | `gshell` | taskbar, Start menu, desktop, tray, notifications, Win-key shortcuts | daily-usable in test mode; logon-shell mode written, not battle-tested |
-| `gfiles` | File Explorer | works; a full redesign is in progress |
+| `gfiles` | File Explorer | works |
 | `gview` | Photos | works |
 | `gnote` | Notepad | works |
 | `gtask` | Task Manager | works |
 | `gplay` | Movies & TV / Groove | works |
 | `gsnap` | Snip & Sketch / PrintScreen | works |
 | `gflyout` | calendar, network and volume flyouts | works |
-| `gpaint` | Paint | in progress |
+| `gpaint` | Paint | works (new) |
 
 "Works" means it builds, runs and was checked on screen. Most interactive paths were verified by
 driving the apps with posted messages and screenshots, not by a human clicking through every
@@ -69,6 +69,7 @@ menu. Expect rough edges.
 - Start menu is a launcher: type and press Enter. No ads, no tiles you did not ask for.
 
 **gfiles**
+- Tabs, a one-row command bar instead of the ribbon, and a breadcrumb you can type into.
 - A folder with 100,000 files opens without building 100,000 rows.
 - Thumbnails and previews are generated only for what is on screen.
 - It is also the file chooser for every other Gopher app, so Ctrl+O never opens Explorer.
@@ -90,6 +91,13 @@ menu. Expect rough edges.
 
 **gplay**
 - Hardware-decoded video through Media Foundation, 31 MB for music, zero CPU when paused.
+
+**gpaint**
+- As simple as Paint, with what Paint lacks: layers with blend modes, real transparency on a
+  checkerboard, a floating selection you can move, scale and rotate before committing, and
+  undo for everything.
+- PNG round trips are lossless, including the alpha channel. Copy and paste keep transparency.
+- Opens and saves layered PSD.
 
 **gsnap**
 - Full screen, window or region to the clipboard and `Pictures\Screenshots`. The process exists
