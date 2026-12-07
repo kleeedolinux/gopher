@@ -1288,9 +1288,23 @@ Transparent areas are saved as {what} (change this with Save As).", fmt.ext().to
     unsafe fn paint(&mut self) {
         let mut ps = PAINTSTRUCT::default();
         let wdc = BeginPaint(self.hwnd, &mut ps);
+        self.draw(wdc, ps.rcPaint);
+        let _ = EndPaint(self.hwnd, &ps);
+        if let Some(path) = self.startlog.take() {
+            // Time from process creation to the first frame on screen.
+            let (mut c, mut e, mut k, mut u) = (FILETIME::default(), FILETIME::default(), FILETIME::default(), FILETIME::default());
+            if GetProcessTimes(GetCurrentProcess(), &mut c, &mut e, &mut k, &mut u).is_ok() {
+                let now = gcore::windows::Win32::System::SystemInformation::GetSystemTimeAsFileTime();
+                let t = |f: FILETIME| (f.dwHighDateTime as u64) << 32 | f.dwLowDateTime as u64;
+                let _ = std::fs::write(path, format!("startup_to_first_paint_ms {:.1}\n", (t(now).saturating_sub(t(c))) as f64 / 10_000.0));
+            }
+        }
+    }
+
+    /// Draw the part of the client area inside `clip` into the back buffer and copy it to `wdc`.
+    unsafe fn draw(&mut self, wdc: HDC, clip: RECT) {
         let rc = gcore::client(self.hwnd);
         if rc.right > 0 && rc.bottom > 0 && self.back.ensure(rc.right, rc.bottom) {
-            let clip = ps.rcPaint;
             let lay = self.lay();
             let dc = self.back.dc;
             let saved = SaveDC(dc);
@@ -1316,16 +1330,6 @@ Transparent areas are saved as {what} (change this with Save As).", fmt.ext().to
             }
             let _ = RestoreDC(dc, saved);
             let _ = BitBlt(wdc, clip.left, clip.top, clip.right - clip.left, clip.bottom - clip.top, Some(dc), clip.left, clip.top, SRCCOPY);
-        }
-        let _ = EndPaint(self.hwnd, &ps);
-        if let Some(path) = self.startlog.take() {
-            // Time from process creation to the first frame on screen.
-            let (mut c, mut e, mut k, mut u) = (FILETIME::default(), FILETIME::default(), FILETIME::default(), FILETIME::default());
-            if GetProcessTimes(GetCurrentProcess(), &mut c, &mut e, &mut k, &mut u).is_ok() {
-                let now = gcore::windows::Win32::System::SystemInformation::GetSystemTimeAsFileTime();
-                let t = |f: FILETIME| (f.dwHighDateTime as u64) << 32 | f.dwLowDateTime as u64;
-                let _ = std::fs::write(path, format!("startup_to_first_paint_ms {:.1}\n", (t(now).saturating_sub(t(c))) as f64 / 10_000.0));
-            }
         }
     }
 
@@ -1423,6 +1427,11 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM)
     let (x, y) = (gcore::lo(lp.0), gcore::hi(lp.0));
     match msg {
         WM_PAINT => app.paint(),
+        WM_PRINTCLIENT => {
+            // PrintWindow / WM_PRINT: render the whole client area into the given DC.
+            let rc = gcore::client(hwnd);
+            app.draw(HDC(wp.0 as *mut _), rc);
+        }
         WM_ERASEBKGND => return LRESULT(1),
         WM_SIZE => app.relayout(),
         WM_GETMINMAXINFO => {
