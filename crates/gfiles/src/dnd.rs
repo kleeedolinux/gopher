@@ -95,15 +95,26 @@ unsafe extern "system" fn leave(this: *mut c_void) -> HRESULT {
 
 unsafe extern "system" fn drop(this: *mut c_void, data: *mut c_void, keys: u32, pt: POINTL, effect: *mut u32) -> HRESULT {
     let Some(a) = app(this) else { return S_OK };
-    a.drop_track(keys, pt, effect);
+    if effect.is_null() {
+        a.drop_end();
+        return S_OK;
+    }
+    let allowed = *effect;
+    // The buttons are released by now. The shell target tells a left drag from a right drag (which gets
+    // the "Copy here / Move here" menu) by the last key state it saw while dragging, so a last-moment
+    // retarget passes that state on - never the key state of the drop itself.
+    let mut chosen = allowed;
+    a.drop_track(a.drop_keys, pt, &mut chosen);
     if let (Some(h), Some(d)) = (&a.drop_helper, &a.drag_data) {
-        let _ = h.Drop(d, &POINT { x: pt.x, y: pt.y }, DROPEFFECT(*effect));
+        let _ = h.Drop(d, &POINT { x: pt.x, y: pt.y }, DROPEFFECT(chosen));
     }
     if a.drop_pin {
+        *effect = 0;
         if let Some(d) = a.drag_data.clone() {
             for p in shell::hdrop_paths(&d) {
                 if attrs(&p).is_some_and(|x| x & A_DIR != 0) {
                     a.pin(&p);
+                    *effect = DROPEFFECT_LINK.0 & allowed;
                 }
             }
         }
@@ -112,7 +123,7 @@ unsafe extern "system" fn drop(this: *mut c_void, data: *mut c_void, keys: u32, 
         let v = *(raw as *const *const DropVtbl);
         let _ = ((*v).drop)(raw, data, keys, pt, effect);
         a.schedule_refresh();
-    } else if !effect.is_null() {
+    } else {
         *effect = 0;
     }
     a.drop_end();
@@ -143,12 +154,56 @@ pub unsafe fn drag_out(a: &mut App, paths: Vec<String>) {
     a.schedule_refresh();
 }
 
+/// Test hook (`--do dnd:<source path>|<row name or @quick>|<key state>`): run a whole drag - enter, over,
+/// drop - through the IDropTarget entry points above, exactly as OLE calls them, and return the effect.
+pub unsafe fn self_test(a: &mut App, src: &str, row: &str, keys: u32) -> u32 {
+    let Some(data) = shell::data_object(a.hwnd, &[src.to_string()]) else { return 99 };
+    let mut pt;
+    if row == "@quick" {
+        let mut r = RECT::default();
+        sm(a.tree, TVM_ENSUREVISIBLE, 0, a.t_quick.0);
+        *(&mut r as *mut RECT as *mut isize) = a.t_quick.0;
+        sm(a.tree, TVM_GETITEMRECT, 1, &mut r as *mut _ as isize);
+        pt = POINT { x: (r.left + r.right) / 2, y: (r.top + r.bottom) / 2 };
+        let _ = ClientToScreen(a.tree, &mut pt);
+    } else if let Some(vi) = a.find_name(row) {
+        let mut r = RECT { left: 2, ..Default::default() }; // LVIR_LABEL
+        sm(a.list, LVM_GETITEMRECT, vi, &mut r as *mut _ as isize);
+        pt = POINT { x: r.left + 4, y: (r.top + r.bottom) / 2 };
+        let _ = ClientToScreen(a.list, &mut pt);
+    } else {
+        // No such row: the empty area at the bottom of the list.
+        let rc = gcore::client(a.list);
+        pt = POINT { x: rc.right / 2, y: rc.bottom - 6 };
+        let _ = ClientToScreen(a.list, &mut pt);
+    }
+    let obj = DropObj { vtbl: &VTBL, app: a as *mut App };
+    let this = &obj as *const DropObj as *mut c_void;
+    let p = POINTL { x: pt.x, y: pt.y };
+    let files = shell::hdrop_paths(&data).len() as u32;
+    let mut e1 = 7u32;
+    // While dragging, the left button is down (MK_LBUTTON); at the drop it has been released.
+    let _ = enter(this, data.as_raw(), keys | 1, p, &mut e1);
+    let hit = !a.drop_path.is_empty() || a.drop_pin;
+    let mut e2 = 7u32;
+    let _ = over(this, keys | 1, p, &mut e2);
+    let mut e3 = 7u32;
+    let _ = drop(this, data.as_raw(), keys, p, &mut e3);
+    // files | target found | effects of enter, over, drop
+    files * 10000 + (hit as u32) * 1000 + e1 * 100 + e2 * 10 + e3
+}
+
 impl App {
     /// Folder under the cursor: (path, tree item to highlight, list row to highlight, pin instead of copy).
     unsafe fn drop_hit(&self, pt: POINTL) -> (String, HTREEITEM, i32, bool) {
         let screen = POINT { x: pt.x, y: pt.y };
         let mut r = RECT::default();
         let none = (String::new(), HTREEITEM(0), -1, false);
+        let mut c = screen;
+        let _ = ScreenToClient(self.hwnd, &mut c);
+        if gcore::pt_in(&self.lay.tabs, c.x, c.y) {
+            return none;
+        }
         let _ = GetWindowRect(self.tree, &mut r);
         if gcore::pt_in(&r, pt.x, pt.y) {
             let (item, path, pin) = self.tree_drop_at(screen);
@@ -188,6 +243,8 @@ impl App {
             return;
         }
         let allowed = *effect;
+        self.drop_keys = keys;
+        self.drop_tab_hover(pt);
         let (path, item, vi, pin) = self.drop_hit(pt);
         let data_raw = self.drag_data.as_ref().map(|d| d.as_raw()).unwrap_or(std::ptr::null_mut());
         if path != self.drop_path || pin != self.drop_pin {
@@ -217,6 +274,26 @@ impl App {
             return;
         }
         *effect = if self.drop_pin && self.drag_data.as_ref().is_some_and(|d| !shell::hdrop_paths(d).is_empty()) { DROPEFFECT_LINK.0 & allowed } else { 0 };
+    }
+
+    /// Holding the drag over another tab for a moment switches to it, so files can be dropped there.
+    unsafe fn drop_tab_hover(&mut self, pt: POINTL) {
+        let mut c = POINT { x: pt.x, y: pt.y };
+        let _ = ScreenToClient(self.hwnd, &mut c);
+        let over = match self.tab_at(c.x, c.y) {
+            Some(i) if i != self.cur => i as i32,
+            _ => -1,
+        };
+        let now = GetTickCount();
+        if over != self.drop_tab.0 {
+            self.drop_tab = (over, now);
+        } else if over >= 0 && now.wrapping_sub(self.drop_tab.1) > 650 {
+            self.drop_tab = (-1, now);
+            self.drop_leave_target();
+            self.drop_path.clear();
+            self.tab_switch(over as usize);
+            let _ = UpdateWindow(self.hwnd);
+        }
     }
 
     unsafe fn drop_leave_target(&mut self) {

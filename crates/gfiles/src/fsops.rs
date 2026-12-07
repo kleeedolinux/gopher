@@ -529,6 +529,43 @@ pub fn list_dirs(path: &str, hidden: bool) -> Vec<Kid> {
         .collect()
 }
 
+/// Sub-folders of `dir` whose name starts with `prefix` (path autocomplete), at most `cap`.
+/// The file system does the matching, so this is quick even in huge folders.
+pub fn complete(dir: &str, prefix: &str, hidden: bool, cap: usize) -> Vec<String> {
+    if prefix.contains(['*', '?', '"', '<', '>', '|']) {
+        return Vec::new();
+    }
+    let mut pat = wpath(&join(dir, prefix));
+    pat.pop();
+    pat.push(b'*' as u16);
+    pat.push(0);
+    let mut names: Vec<Vec<u16>> = Vec::new();
+    unsafe {
+        let mut fd = WIN32_FIND_DATAW::default();
+        let Ok(h) = FindFirstFileExW(PCWSTR(pat.as_ptr()), FindExInfoBasic, &mut fd as *mut _ as *mut c_void, FindExSearchNameMatch, None, FIND_FIRST_EX_LARGE_FETCH) else {
+            return Vec::new();
+        };
+        let key: Vec<u16> = prefix.encode_utf16().map(lower).collect();
+        loop {
+            let len = fd.cFileName.iter().position(|&c| c == 0).unwrap_or(fd.cFileName.len());
+            let name = &fd.cFileName[..len];
+            // The pattern also matches short (8.3) names: keep real prefix matches only.
+            if fd.dwFileAttributes & A_DIR != 0 && !dots(name) && (hidden || fd.dwFileAttributes & A_HIDDEN == 0) && starts_ci(name, &key) {
+                let mut n = name.to_vec();
+                n.push(0);
+                names.push(n);
+            }
+            if names.len() >= 400 || FindNextFileW(h, &mut fd).is_err() {
+                break;
+            }
+        }
+        let _ = FindClose(h);
+        names.sort_unstable_by(|a, b| StrCmpLogicalW(PCWSTR(a.as_ptr()), PCWSTR(b.as_ptr())).cmp(&0));
+    }
+    names.truncate(cap);
+    names.iter().map(|n| from_w(n)).collect()
+}
+
 /// Names of the sub-folders of `path` in Explorer's order, at most `cap` (breadcrumb dropdowns).
 pub fn sub_names(path: &str, hidden: bool, cap: usize) -> Vec<String> {
     let mut names: Vec<Vec<u16>> = Vec::new();

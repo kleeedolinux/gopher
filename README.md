@@ -15,33 +15,23 @@
 tray, and a pile of helper processes that sit on hundreds of megabytes and wake up whenever they
 feel like it, including while you are in a game.
 
-Gopher is a replacement shell. It looks like Windows 10, it is made of small native executables,
-and anything that is not on screen is not running.
+Gopher is a replacement shell plus the apps you actually open every day. It looks like
+Windows 10, it is made of small native executables, and anything that is not on screen is not
+running.
 
-Measured on the development machine (Windows 10 LTSC 21H2, release build, Gopher running next to
-a live Explorer session for comparison):
+Measured on the development machine (Windows 10 LTSC 21H2, release builds, Gopher running next to
+a live Explorer session):
 
 | Process | Working set | Private memory |
 |---|---:|---:|
-| **`gshell`** - taskbar + Start menu + tray | **4.1 MB** | **1.6 MB** |
+| **`gshell`** - taskbar, Start, tray, notifications | **2.7 MB** idle | **6.8 MB** |
 | `explorer.exe` (shell) | 162.5 MB | 327.7 MB |
 | `StartMenuExperienceHost` | 86.8 MB | 57.6 MB |
 | `ShellExperienceHost` | 51.1 MB | 58.0 MB |
 | `SearchApp` | 184.5 MB | 161.1 MB |
 
-The whole shell is one 451 KB executable with four threads.
-
-## What is in the burrow
-
-| Binary | Replaces | State |
-|---|---|---|
-| `gshell` | taskbar, Start menu, desktop, tray, Win-key shortcuts | works in test mode; logon-shell mode is written but not battle-tested yet |
-| `gfiles` | File Explorer | works |
-| `gview` | Photos | works |
-| `gsnap` | Snip & Sketch / PrintScreen | works |
-| `gflyout` | calendar, network and volume flyouts | in progress |
-| `gnote` | Notepad | in progress |
-| `gtask` | Task Manager | in progress |
+Idle CPU of the shell: 0 ms over 45 seconds. Nothing ticks except a clock that wakes once a
+minute.
 
 <p align="center">
   <img src="assets/taskbar-start.png" alt="Start button and grouped task buttons">
@@ -49,40 +39,64 @@ The whole shell is one 451 KB executable with four threads.
   <img src="assets/taskbar-tray.png" alt="Tray, network, volume and clock">
 </p>
 
-### gshell
+## What is in the burrow
 
-- Windows 10 taskbar: Start button, one button per app with windows grouped, accent underline,
-  tray with small icons, network and volume, clock, show-desktop sliver.
-- Start menu with the original layout: rail, alphabetical list, program folders that expand,
-  type to search, tiles.
-- Right-click menus everywhere, in the modern dark style: Win+X menu on Start, window and group
-  actions on task buttons, cascade / stack / side by side on the bar.
-- As the logon shell it also owns the desktop (wallpaper is painted by Windows itself, Gopher
-  holds zero bytes of it), hosts the tray, runs your startup programs and handles
-  `Win`, `Win+E`, `Win+R`, `Win+D`, `Win+I`, `Win+X`, `Win+arrows`, `PrintScreen`, `Win+Shift+S`.
-- Plain GDI. No GPU surfaces, no animations, no web views. It steps behind fullscreen apps.
+<p align="center"><img src="assets/icons-sheet.png" alt="Gopher app icons" width="760"></p>
 
-### gfiles
+| App | Replaces | State |
+|---|---|---|
+| `gshell` | taskbar, Start menu, desktop, tray, notifications, Win-key shortcuts | daily-usable in test mode; logon-shell mode written, not battle-tested |
+| `gfiles` | File Explorer | works; a full redesign is in progress |
+| `gview` | Photos | works |
+| `gnote` | Notepad | works |
+| `gtask` | Task Manager | works |
+| `gplay` | Movies & TV / Groove | works |
+| `gsnap` | Snip & Sketch / PrintScreen | works |
+| `gflyout` | calendar, network and volume flyouts | works |
+| `gpaint` | Paint | in progress |
 
-<p align="center"><img src="assets/files.png" alt="gfiles" width="760"></p>
+"Works" means it builds, runs and was checked on screen. Most interactive paths were verified by
+driving the apps with posted messages and screenshots, not by a human clicking through every
+menu. Expect rough edges.
 
-- Virtual list: a folder with 100,000 files lists without loading 100,000 rows.
-- The real shell context menu on files, real clipboard formats (copy in Gopher, paste anywhere).
-- Recycle bin, rename, new folder, properties, history, filter-as-you-type, live refresh.
-- `gfiles --pick` turns it into a file chooser for the other Gopher apps.
+## What Windows does not do
 
-### gview
+**Shell**
+- The whole shell is one process of a few megabytes instead of five processes of hundreds.
+- Flyouts (calendar, Wi-Fi, volume) are separate tiny programs that exist only while open.
+- It steps behind fullscreen apps and holds notifications until you are out of the game.
+- Notifications from both worlds in one center: classic tray balloons and modern toasts.
+- Start menu is a launcher: type and press Enter. No ads, no tiles you did not ask for.
 
-<p align="center"><img src="assets/photos.png" alt="gview" width="760"></p>
+**gfiles**
+- A folder with 100,000 files opens without building 100,000 rows.
+- Thumbnails and previews are generated only for what is on screen.
+- It is also the file chooser for every other Gopher app, so Ctrl+O never opens Explorer.
 
-- Decodes straight to window size. A 24 MP JPEG opens in about 33 ms and costs about 14 MB.
+**gview**
+- Decodes straight to window size: a 24 MP JPEG opens in about 33 ms and costs about 14 MB.
 - Full resolution is decoded only when you zoom in, and dropped again when you zoom out.
-- The next photo is decoded in the background, so the arrow keys are instant.
+- Opens what Photos on a clean Windows 10 will not: WebP, HEIC, JPEG XL, JPEG 2000, SVG, PSD,
+  TGA, QOI, PCX, HDR and camera RAW. AVIF is not supported yet.
 
-### gsnap
+**gnote**
+- Tabs. Find and replace inside the window. Keeps the file's encoding and line endings as they
+  were. 14 MB with four tabs open.
 
-Full screen, active window or a dragged region. Lands on the clipboard and in
-`Pictures\Screenshots`. The process exists only while you are taking the shot.
+**gtask**
+- Apps, background and Windows processes in sections, like the original, with every column
+  sortable, at about 1% of one core while open and nothing when minimized.
+- Suspend and resume a process, lower its priority, trim memory of everything in one click.
+
+**gplay**
+- Hardware-decoded video through Media Foundation, 31 MB for music, zero CPU when paused.
+
+**gsnap**
+- Full screen, window or region to the clipboard and `Pictures\Screenshots`. The process exists
+  only while you take the shot.
+
+<p align="center"><img src="assets/files-dark.png" alt="gfiles" width="760"></p>
+<p align="center"><img src="assets/photos.png" alt="gview" width="760"></p>
 
 ## Build
 
@@ -96,12 +110,16 @@ cargo build --release
 
 `.cargo/config.toml` points at the linker and `dlltool` of an llvm-mingw install. Change the two
 paths there to wherever yours lives. Binaries end up in
-`target/x86_64-pc-windows-gnullvm/release/`.
+`target/x86_64-pc-windows-gnullvm/release/`. Keep them in one folder: the apps find each other
+as siblings.
+
+`main` moves fast. If a crate that is marked "in progress" above does not compile, build the
+others with `cargo build --release -p gshell -p gview ...`.
 
 ## Try it
 
 Run `gshell.exe` while Explorer is still running. Gopher notices, goes into test mode and draws
-its taskbar over Explorer's. Nothing is changed on the system. Right-click the bar to exit.
+its taskbar over Explorer's. Nothing is changed on the system. `gshell.exe --exit` stops it.
 
 ## Make it your shell
 
@@ -113,23 +131,26 @@ gshell.exe --uninstall   # gives the session back to Explorer
 Per user, no admin rights, no system files touched. If something goes wrong:
 `Ctrl+Shift+Esc`, then *File > Run new task > explorer.exe*.
 
-Logon-shell mode is new code. Try test mode first.
+Logon-shell mode is new code that has not run on a real session yet. Try test mode first.
 
 ## Layout
 
 ```
 crates/
-  gcore     shared Win32 helpers (strings, DPI, double-buffered paint, theme)
+  gcore     shared Win32 helpers (strings, DPI, paint, theme, file chooser)
   gshell    the shell
-  gfiles    file manager
+  gfiles    file manager and file chooser
   gview     photo viewer
-  gsnap     screenshots
-  gflyout   calendar / network / volume flyouts
   gnote     notepad
   gtask     task manager
+  gplay     music and video player
+  gsnap     screenshots
+  gflyout   calendar / network / volume flyouts
+  gpaint    paint
 ```
 
-One dependency: the [`windows`](https://crates.io/crates/windows) crate.
+The shell and most apps depend on one crate: [`windows`](https://crates.io/crates/windows).
+`gview` adds pure-Rust decoders for the formats Windows lacks.
 
 ## Identity
 

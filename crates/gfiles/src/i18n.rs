@@ -124,6 +124,7 @@ pub fn tr(s: &'static str) -> &'static str {
         "New window" => "Nova janela",
         "Close tab" => "Fechar guia",
         "Close other tabs" => "Fechar outras guias",
+        "Reopen closed tab" => "Reabrir guia fechada",
         "Duplicate tab" => "Duplicar guia",
         "Pin to Quick access" => "Fixar no Acesso rápido",
         "Unpin from Quick access" => "Desafixar do Acesso rápido",

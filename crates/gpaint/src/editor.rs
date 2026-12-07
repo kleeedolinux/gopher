@@ -241,6 +241,8 @@ enum Pending {
     Lasso(Vec<Pt>, SelMode),
     Pick(bool),
     Adjust,
+    /// A layer property being dragged (opacity slider); committed under this name.
+    Prop(&'static str),
 }
 
 pub struct Editor {
@@ -743,7 +745,7 @@ impl Editor {
                 let r = *right;
                 self.pick(p, r);
             }
-            Pending::None | Pending::Adjust => {}
+            Pending::None | Pending::Adjust | Pending::Prop(_) => {}
         }
         self.pending = pending;
     }
@@ -846,6 +848,7 @@ impl Editor {
                 self.ui_dirty = true;
             }
             Pending::Adjust => self.pending = Pending::Adjust,
+            Pending::Prop(n) => self.pending = Pending::Prop(n),
             Pending::None => {}
         }
         let _ = m;
@@ -952,6 +955,7 @@ impl Editor {
                 }
             }
             Pending::Adjust => self.push("Adjustment"),
+            Pending::Prop(n) => self.push(n),
             Pending::Crop(..) | Pending::SelDrag(..) | Pending::Lasso(..) | Pending::Pick(_) => self.overlay_dirty = true,
         }
     }
@@ -1896,31 +1900,42 @@ impl Editor {
         self.ui_dirty = true;
     }
 
-    fn layer_prop(&mut self, i: usize, name: Option<&str>, f: impl FnOnce(&mut Layer)) {
+    fn layer_prop(&mut self, i: usize, name: &str, f: impl FnOnce(&mut Layer)) {
         self.commit_pending();
         let Some(slot) = self.doc.layers.get_mut(i) else { return };
         f(Arc::make_mut(slot));
         self.mark_all();
-        if let Some(n) = name {
-            self.push(n);
-        }
+        self.push(name);
     }
 
     pub fn toggle_visible(&mut self, i: usize) {
-        self.layer_prop(i, Some("Layer visibility"), |l| l.visible = !l.visible);
+        self.layer_prop(i, "Layer visibility", |l| l.visible = !l.visible);
     }
 
     pub fn toggle_lock(&mut self, i: usize) {
-        self.layer_prop(i, Some("Lock transparency"), |l| l.lock_alpha = !l.lock_alpha);
+        self.layer_prop(i, "Lock transparency", |l| l.lock_alpha = !l.lock_alpha);
     }
 
-    /// Opacity 0..=100. `commit` = false while a slider is being dragged.
+    /// Opacity 0..=100. `commit` = false while a slider is being dragged (the change then
+    /// stays pending and becomes one undo step when the drag ends or anything else happens).
     pub fn set_layer_opacity(&mut self, i: usize, v: i32, commit: bool) {
-        self.layer_prop(i, if commit { Some("Layer opacity") } else { None }, |l| l.opacity = v.clamp(0, 100) as u8);
+        const NAME: &str = "Layer opacity";
+        if !matches!(self.pending, Pending::Prop(_)) {
+            self.commit_pending();
+        }
+        let Some(slot) = self.doc.layers.get_mut(i) else { return };
+        Arc::make_mut(slot).opacity = v.clamp(0, 100) as u8;
+        self.mark_all();
+        if commit {
+            self.pending = Pending::None;
+            self.push(NAME);
+        } else {
+            self.pending = Pending::Prop(NAME);
+        }
     }
 
     pub fn set_layer_blend(&mut self, i: usize, b: crate::px::Blend) {
-        self.layer_prop(i, Some("Blend mode"), |l| l.blend = b);
+        self.layer_prop(i, "Blend mode", |l| l.blend = b);
     }
 
     pub fn rename_layer(&mut self, i: usize, name: &str) {
@@ -1928,7 +1943,7 @@ impl Editor {
         if name.trim().is_empty() {
             return;
         }
-        self.layer_prop(i, Some("Rename layer"), |l| l.name = name);
+        self.layer_prop(i, "Rename layer", |l| l.name = name);
     }
 
     // ----- adjustments -----

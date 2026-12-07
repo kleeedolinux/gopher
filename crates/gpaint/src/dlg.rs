@@ -550,7 +550,7 @@ struct ColorDlg {
     sv_hue: f32,
 }
 
-const SV: i32 = 220;
+const SV: i32 = 264;
 
 impl ColorDlg {
     fn sc(&self, v: i32) -> i32 {
@@ -575,13 +575,13 @@ impl ColorDlg {
         rect(self.sc(16), self.sc(16), self.sc(16 + SV), self.sc(16 + SV))
     }
     fn hue_r(&self) -> RECT {
-        rect(self.sc(248), self.sc(16), self.sc(272), self.sc(16 + SV))
+        rect(self.sc(SV + 28), self.sc(16), self.sc(SV + 52), self.sc(16 + SV))
     }
     fn alpha_r(&self) -> RECT {
-        rect(self.sc(284), self.sc(16), self.sc(308), self.sc(16 + SV))
+        rect(self.sc(SV + 64), self.sc(16), self.sc(SV + 88), self.sc(16 + SV))
     }
     fn right(&self) -> i32 {
-        self.sc(324)
+        self.sc(SV + 104)
     }
     fn prev_r(&self) -> RECT {
         rect(self.right(), self.sc(16), self.right() + self.sc(170), self.sc(56))
@@ -751,7 +751,7 @@ pub fn color_dialog(owner: HWND, title: &str, th: &Theme, initial: u32) -> Optio
         let mut st = ColorDlg { h: 0.0, s: 0.0, v: 0.0, a: 255, old: initial, hex: String::new(), hex_focus: false, hex_fresh: true, drag: 0, hot: 0, done: None, th: *th, font, dpi, sv_cache: Vec::new(), sv_hue: -1.0 };
         st.set_color(initial);
         st.sync_hex();
-        let hwnd = make_dialog(COLOR_CLASS, owner, title, st.sc(510), st.sc(16 + SV + 16), th.dark);
+        let hwnd = make_dialog(COLOR_CLASS, owner, title, st.sc(SV + 104 + 170 + 16), st.sc(16 + SV + 16), th.dark);
         if hwnd.0.is_null() {
             let _ = DeleteObject(font.into());
             return None;

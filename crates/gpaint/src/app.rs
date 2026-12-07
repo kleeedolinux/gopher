@@ -183,6 +183,7 @@ pub struct App {
     autosave_thread: Option<std::thread::JoinHandle<()>>,
     flat_notice: bool,
     flat_matte_known: bool,
+    theme_forced: bool,
     args: Option<Args>,
     save_quality: i32,
     save_matte: usize,
@@ -202,7 +203,14 @@ fn file_name(path: &str) -> &str {
     path.rsplit(['\\', '/']).next().unwrap_or(path)
 }
 
+/// Modifier keys. Scripted UI tests (`ui mods ...`) override the real keyboard.
+static TEST_MODS: std::sync::atomic::AtomicI32 = std::sync::atomic::AtomicI32::new(-1);
+
 fn mods() -> Mods {
+    let t = TEST_MODS.load(Ordering::Relaxed);
+    if t >= 0 {
+        return Mods { shift: t & 1 != 0, ctrl: t & 2 != 0, alt: t & 4 != 0 };
+    }
     unsafe { Mods { shift: GetKeyState(VK_SHIFT.0 as i32) < 0, ctrl: GetKeyState(VK_CONTROL.0 as i32) < 0, alt: GetKeyState(VK_MENU.0 as i32) < 0 } }
 }
 
@@ -522,7 +530,7 @@ impl App {
         if !self.confirm_discard() {
             return;
         }
-        let filter = "*.png;*.jpg;*.jpeg;*.bmp;*.gif;*.tif;*.tiff;*.ico;*.webp;*.heic;*.jxr;*.dds;*.gpaint";
+        let filter = "*.png;*.jpg;*.jpeg;*.bmp;*.gif;*.tif;*.tiff;*.psd;*.psb;*.gpaint;*.ico;*.webp;*.heic;*.jxr;*.dds";
         if let Some(p) = self.choose_file(false, filter, "") {
             self.open_path(&p);
         }
@@ -556,18 +564,18 @@ impl App {
         let through_form = save_as || path.is_empty() || fmt.is_none();
         if through_form {
             // Step 1: our own small "save as" form (the file chooser has no type dropdown).
-            let kinds = [Fmt::Png, Fmt::Jpeg, Fmt::Bmp, Fmt::Gif, Fmt::Tiff, Fmt::Gpaint];
-            let names = ["PNG - lossless, keeps transparency", "JPEG - photos, no transparency", "BMP - no transparency", "GIF - 256 colors", "TIFF - lossless, keeps transparency", "gpaint - keeps all layers"];
+            let kinds = [Fmt::Png, Fmt::Jpeg, Fmt::Bmp, Fmt::Gif, Fmt::Tiff, Fmt::Psd, Fmt::Gpaint];
+            let names = ["PNG (keeps transparency)", "JPEG (photos)", "BMP", "GIF (256 colors)", "TIFF (keeps transparency)", "Photoshop PSD (keeps the layers)", "gpaint (keeps the layers)"];
             let def = match fmt {
                 Some(f) => kinds.iter().position(|k| *k == f).unwrap_or(0),
-                None if layered => 5,
+                None if layered => 6,
                 None => 0,
             };
             let mut f = vec![
                 Field::Choice { label: "File type".into(), opts: names.iter().map(|s| s.to_string()).collect(), val: def },
                 Field::Slider { label: "JPEG quality".into(), val: self.save_quality, min: 1, max: 100, unit: "" },
                 Field::Choice { label: "Transparent areas".into(), opts: vec!["become white".into(), "become black".into(), "become the background color".into()], val: self.save_matte },
-                Field::Note(if transparent { "The last option is used for JPEG and BMP, which cannot\nstore transparency. PNG, TIFF and gpaint keep it.".into() } else { "This picture has no transparent areas.".into() }),
+                Field::Note(if transparent { "The last option is used for JPEG and BMP, which cannot\nstore transparency. PNG, TIFF, PSD and gpaint keep it.".into() } else { "This picture has no transparent areas.".into() }),
             ];
             if !dlg::form(self.hwnd, "Save as", "Choose file...", &self.th.clone(), &mut f, &mut |_, _| {}) {
                 return false;
@@ -591,11 +599,11 @@ Transparent areas are saved as {what} (change this with Save As).", fmt.ext().to
             }
             self.flat_matte_known = true;
         }
-        if layered && fmt != Fmt::Gpaint && !self.flat_notice {
+        if layered && fmt != Fmt::Gpaint && fmt != Fmt::Psd && !self.flat_notice {
             self.flat_notice = true;
             gcore::msg_box(
                 Some(self.hwnd),
-                "This file type holds one flat picture, so a merged copy of the layers is saved.\nYour layers stay available here; save as \"gpaint\" to keep them in a file.",
+                "This file type holds one flat picture, so a merged copy of the layers is saved.\nYour layers stay available here; save as PSD or gpaint to keep them in a file.",
                 APP_NAME,
                 MB_ICONINFORMATION,
             );
@@ -642,7 +650,15 @@ Transparent areas are saved as {what} (change this with Save As).", fmt.ext().to
             return;
         }
         let id = self.ed.hist.cur_id();
-        if id == self.autosaved_id || self.autosave_busy.swap(true, Ordering::AcqRel) {
+        if id == self.autosaved_id {
+            // Nothing new since the last recovery copy: stop ticking until the next change.
+            unsafe {
+                let _ = KillTimer(Some(self.hwnd), T_AUTOSAVE);
+            }
+            self.autosave_on = false;
+            return;
+        }
+        if self.autosave_busy.swap(true, Ordering::AcqRel) {
             return;
         }
         self.autosaved_id = id;
@@ -1506,7 +1522,7 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM)
                 app.open_path(&gcore::from_w(&buf));
             }
         }
-        WM_SETTINGCHANGE | WM_SYSCOLORCHANGE => {
+        WM_SETTINGCHANGE | WM_SYSCOLORCHANGE if !app.theme_forced => {
             let dark = gcore::is_dark();
             if dark != app.th.dark {
                 app.th = ui::theme(dark);
@@ -1600,7 +1616,12 @@ impl App {
         }
         self.font = gcore::font(self.s(13), 400, gcore::UI_FACE);
         self.small = gcore::font(self.s(11), 400, gcore::UI_FACE);
-        self.icons = gcore::font(self.s(16), 400, gcore::ICON_FACE);
+        // Grayscale anti-aliasing for the icon font: ClearType would tint thin glyph strokes.
+        let mut lf = LOGFONTW { lfHeight: -self.s(16), lfWeight: 400, lfQuality: ANTIALIASED_QUALITY, ..Default::default() };
+        for (i, c) in gcore::ICON_FACE.encode_utf16().take(31).enumerate() {
+            lf.lfFaceName[i] = c;
+        }
+        self.icons = unsafe { CreateFontIndirectW(&lf) };
         self.icon_cache.clear();
     }
 
@@ -1632,6 +1653,96 @@ impl App {
         }
     }
 
+    /// One scripted UI event, delivered straight to this window's handlers (no real input):
+    /// `down X Y [right|middle|dbl]`, `move X Y`, `up X Y`, `wheel DELTA X Y`, `key NAME`,
+    /// `char C`, `cmd ID`, `mods [shift] [ctrl] [alt]`, `zoom PERCENT`, `canvas X Y` style
+    /// coordinates are client pixels; `cdown/cmove/cup X Y` take canvas coordinates instead.
+    unsafe fn ui_step(&mut self, line: &str) -> Result<(), String> {
+        let a: Vec<&str> = line.split_whitespace().collect();
+        let n = |i: usize| a.get(i).and_then(|v| v.parse::<i32>().ok()).ok_or_else(|| "bad arguments".to_string());
+        let has = |k: &str| a.iter().any(|v| *v == k);
+        let cpt = |app: &App| -> Result<(i32, i32), String> {
+            let c = app.lay().canvas;
+            // Middle of the canvas pixel, in client coordinates.
+            let (x, y) = app.view.to_screen(n(1)? as f64 + 0.5, n(2)? as f64 + 0.5);
+            Ok((c.left + x.floor() as i32, c.top + y.floor() as i32))
+        };
+        match a.first().copied().unwrap_or("") {
+            "down" => self.on_mouse_down(n(1)?, n(2)?, has("right"), has("middle"), has("dbl")),
+            "move" => self.on_mouse_move(n(1)?, n(2)?),
+            "up" => self.on_mouse_up(n(1)?, n(2)?),
+            "cdown" => {
+                let (x, y) = cpt(self)?;
+                self.on_mouse_down(x, y, has("right"), has("middle"), has("dbl"));
+            }
+            "cmove" => {
+                let (x, y) = cpt(self)?;
+                self.on_mouse_move(x, y);
+            }
+            "cup" => {
+                let (x, y) = cpt(self)?;
+                self.on_mouse_up(x, y);
+            }
+            "wheel" => {
+                let mut p = POINT { x: n(2)?, y: n(3)? };
+                let _ = ClientToScreen(self.hwnd, &mut p);
+                self.on_wheel(n(1)?, p.x, p.y);
+            }
+            "key" => {
+                let k = a.get(1).copied().unwrap_or("");
+                let vk = match k {
+                    "enter" => VK_RETURN,
+                    "esc" => VK_ESCAPE,
+                    "delete" => VK_DELETE,
+                    "tab" => VK_TAB,
+                    "left" => VK_LEFT,
+                    "right" => VK_RIGHT,
+                    "up" => VK_UP,
+                    "down" => VK_DOWN,
+                    "space" => VK_SPACE,
+                    "[" => VK_OEM_4,
+                    "]" => VK_OEM_6,
+                    _ if k.len() == 1 => VIRTUAL_KEY(k.to_ascii_uppercase().as_bytes()[0] as u16),
+                    _ => return Err("unknown key".into()),
+                };
+                self.on_key_down(vk);
+                if vk == VK_SPACE && has("release") {
+                    self.space = false;
+                }
+            }
+            "char" => {
+                for c in line[4..].trim().chars() {
+                    self.on_char(c as u32);
+                }
+            }
+            "cmd" => self.command(n(1)? as u32),
+            "mods" => TEST_MODS.store(has("shift") as i32 | (has("ctrl") as i32) << 1 | (has("alt") as i32) << 2, Ordering::Relaxed),
+            "zoom" => self.set_zoom(n(1)? as f64 / 100.0, None),
+            "expect_tool" => {
+                let want = a.get(1).copied().unwrap_or("");
+                let got = crate::editor::TOOLS.iter().find(|t| t.0 == self.ed.tool).map(|t| t.3).unwrap_or("");
+                if got != want {
+                    return Err(format!("tool is {got}"));
+                }
+            }
+            "expect_zoom" => {
+                let got = (self.view.zoom * 100.0).round() as i32;
+                if got != n(1)? {
+                    return Err(format!("zoom is {got}"));
+                }
+            }
+            "expect_title" => {
+                let want = line[12..].trim();
+                let got = format!("{}{}", self.title_name(), if self.ed.modified() { "*" } else { "" });
+                if got != want {
+                    return Err(format!("title is {got}"));
+                }
+            }
+            _ => return Err("unknown ui command".into()),
+        }
+        Ok(())
+    }
+
     /// Things to do once the window is up: open the file, offer recovery, run test switches.
     fn started(&mut self, _wp: usize) {
         let args = self.args.take().unwrap_or_default();
@@ -1644,7 +1755,26 @@ impl App {
             let mut log = Vec::new();
             match std::fs::read_to_string(sp) {
                 Ok(text) => {
-                    let fails = crate::script::run(&mut self.ed, &text, &mut log);
+                    // Lines starting with "ui" go through the window's own input handlers
+                    // (hit testing, view transform, capture); the rest drive the editor.
+                    let mut fails = 0;
+                    for (n, line) in text.lines().enumerate() {
+                        let t = line.trim();
+                        if let Some(rest) = t.strip_prefix("ui ") {
+                            if let Err(e) = unsafe { self.ui_step(rest) } {
+                                fails += 1;
+                                log.push(format!("FAIL line {}: {t}: {e}", n + 1));
+                            }
+                        } else {
+                            let before = log.len();
+                            fails += crate::script::run(&mut self.ed, line, &mut log);
+                            for l in log.iter_mut().skip(before) {
+                                *l = l.replace("line 1:", &format!("line {}:", n + 1));
+                            }
+                        }
+                        self.sync();
+                    }
+                    TEST_MODS.store(-1, Ordering::Relaxed);
                     log.push(format!("script finished, {fails} failure(s)"));
                 }
                 Err(e) => log.push(format!("FAIL cannot read script: {e}")),
@@ -1850,7 +1980,7 @@ pub fn run(args: Args) -> i32 {
         if hwnd.0.is_null() {
             return 1;
         }
-        let dark = gcore::is_dark();
+        let dark = args.theme.unwrap_or_else(gcore::is_dark);
         let mut ed = Editor::new(initial_doc(&args));
         ed.text_raster = Some(Box::new(crate::textr::GdiText));
         dlg::NOACTIVATE.store(args.noactivate, Ordering::Relaxed);
@@ -1901,6 +2031,7 @@ pub fn run(args: Args) -> i32 {
             autosave_thread: None,
             flat_notice: false,
             flat_matte_known: false,
+            theme_forced: args.theme.is_some(),
             args: None,
             save_quality: 90,
             save_matte: 0,
@@ -1914,11 +2045,24 @@ pub fn run(args: Args) -> i32 {
         gcore::dark_titlebar(hwnd, dark);
         a.tip = make_tooltip(hwnd, dark);
         gcore::set_state(hwnd, app);
-        let _ = SetWindowPos(hwnd, None, 0, 0, sc(hwnd, 1280), sc(hwnd, 800), SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE);
+        // Size the window for the monitor it opened on: roomy, but always fully on screen.
+        let mut mi = MONITORINFO { cbSize: std::mem::size_of::<MONITORINFO>() as u32, ..Default::default() };
+        if GetMonitorInfoW(MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST), &mut mi).as_bool() {
+            let wa = mi.rcWork;
+            let (ww, wh) = ((wa.right - wa.left).max(200), (wa.bottom - wa.top).max(200));
+            let (w, h) = (sc(hwnd, 1400).min(ww * 92 / 100), sc(hwnd, 900).min(wh * 94 / 100));
+            let _ = SetWindowPos(hwnd, None, wa.left + (ww - w) / 2, wa.top + (wh - h) / 2, w, h, SWP_NOZORDER | SWP_NOACTIVATE);
+        } else {
+            let _ = SetWindowPos(hwnd, None, 0, 0, sc(hwnd, 1280), sc(hwnd, 800), SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE);
+        }
         DragAcceptFiles(hwnd, true);
         a.build_opts();
         a.zoom_fit(false);
         a.update_title();
+        if args.offscreen {
+            // Test runs: keep the window off the visible desktop so it cannot get in the way.
+            let _ = SetWindowPos(hwnd, None, -30000, -30000, sc(hwnd, 1256), sc(hwnd, 684), SWP_NOZORDER | SWP_NOACTIVATE);
+        }
         let noact = args.noactivate;
         a.args = Some(args);
         // Show first, then do anything slow (opening a big file) behind a visible window.

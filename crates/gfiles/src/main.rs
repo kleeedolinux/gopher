@@ -19,6 +19,7 @@ mod home;
 mod i18n;
 mod settings;
 mod shell;
+mod suggest;
 mod theme;
 mod thumbs;
 mod tree;
@@ -73,6 +74,7 @@ const T_HOLD: usize = 5;
 const T_BUSY: usize = 6;
 const T_TREESEL: usize = 7;
 const T_LOADING: usize = 8;
+const T_SCRIPT: usize = 9;
 
 const THUMB_BUDGET: usize = 48 << 20;
 const ST_FOC: LIST_VIEW_ITEM_STATE_FLAGS = LIST_VIEW_ITEM_STATE_FLAGS(1);
@@ -137,6 +139,8 @@ struct Opts {
     rename: bool,
     edit_addr: bool,
     hot: String,
+    /// `--do "cmd;cmd;..."`: commands run one by one after startup (see App::script_step).
+    script: String,
 }
 
 fn parse_args() -> Opts {
@@ -162,6 +166,7 @@ fn parse_args() -> Opts {
             "--rename" => o.rename = true,
             "--edit-addr" => o.edit_addr = true,
             "--hot" => o.hot = it.next().unwrap_or_default(),
+            "--do" => o.script = it.next().unwrap_or_default(),
             _ => rest.push(a),
         }
     }
@@ -171,8 +176,14 @@ fn parse_args() -> Opts {
     o
 }
 
+/// Set while the list's scrollbar theme is switched behind the ListView's back (see apply_theme).
+static THEME_HOLD: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
 /// ListView subclass: the column header and the rename edit talk to the ListView, not to us.
 unsafe extern "system" fn list_sub(h: HWND, msg: u32, wp: WPARAM, lp: LPARAM, _id: usize, data: usize) -> LRESULT {
+    if msg == WM_THEMECHANGED && THEME_HOLD.load(Ordering::Relaxed) {
+        return DefWindowProcW(h, msg, wp, lp);
+    }
     if data != 0 {
         let a = &*(data as *const App);
         if msg == WM_NOTIFY {
@@ -344,6 +355,8 @@ pub struct App {
     last_focus: HWND,
     test: bool,
     keys_seen: bool,
+    script: Vec<String>,
+    test_note: String,
 
     // Custom-drawn chrome (see chrome.rs).
     lay: Lay,
@@ -354,6 +367,12 @@ pub struct App {
     tip_z: Z,
     crumbs: Vec<Crumb>,
     addr_edit: bool,
+    // Path autocomplete popup of the address box (see suggest.rs).
+    sugg: HWND,
+    sugg_items: Vec<String>,
+    sugg_sel: i32,
+    sugg_hot: i32,
+    sugg_mute: bool,
     drag_base: i32,
     busy: bool,
     busy_pos: i32,
@@ -365,6 +384,8 @@ pub struct App {
     t: Tab,
     tabs: Vec<Tab>,
     cur: usize,
+    /// Paths of closed tabs, for Ctrl+Shift+T.
+    closed: Vec<String>,
 
     // View state shared by all tabs.
     vmode: usize,
@@ -431,6 +452,8 @@ pub struct App {
     drop_path: String,
     drop_pin: bool,
     drop_vi: i32,
+    drop_keys: u32,
+    drop_tab: (i32, u32),
     drop_helper: Option<IDropTargetHelper>,
     dragging: bool,
 
@@ -468,6 +491,14 @@ impl App {
         h
     }
 
+    /// Message box owned by the window. Automated test runs (GFILES_TEST) never block on one.
+    fn msg(&self, text: &str, title: &str, style: MESSAGEBOX_STYLE) -> MESSAGEBOX_RESULT {
+        if self.test {
+            return IDCANCEL;
+        }
+        gcore::msg_box(Some(self.hwnd), text, title, style)
+    }
+
     /// The window that shows the folder content: the file list, or the tile view for This PC.
     fn view_hwnd(&self) -> HWND {
         if is_pc(&self.t.path) {
@@ -487,12 +518,14 @@ impl App {
         self.home_hot = -1;
         self.home_sel = -1;
         self.drop_vi = -1;
+        self.sugg_sel = -1;
+        self.sugg_hot = -1;
         self.load_settings();
         let vis = WS_VISIBLE.0;
 
         self.addr = self.child("EDIT", "", ES_AUTOHSCROLL as u32, WINDOW_EX_STYLE(0), ID_ADDR);
         self.search = self.child("EDIT", "", vis | ES_AUTOHSCROLL as u32 | WS_TABSTOP.0, WINDOW_EX_STYLE(0), ID_SEARCH);
-        let _ = SHAutoComplete(self.addr, SHACF_FILESYS_DIRS | SHACF_AUTOSUGGEST_FORCE_ON);
+        self.sugg_create();
 
         self.tree_create();
         self.list = self.child(
@@ -611,8 +644,18 @@ impl App {
             let _ = DeleteObject(self.brush_field.into());
         }
         self.brush_field = CreateSolidBrush(p.field);
-        for h in [self.tree, self.list, self.home] {
+        for h in [self.tree, self.home] {
             theme::style(h, self.dark, "DarkMode_Explorer", "Explorer");
+        }
+        // Dark list: rows from the "ItemsView" theme class (what Explorer's own dark file list uses: grey
+        // hover and selection), scrollbars from "DarkMode_Explorer". The ListView picks its row theme when
+        // it sees WM_THEMECHANGED, so the second SetWindowTheme is hidden from it (list_sub hands that one
+        // message straight to DefWindowProc, which refreshes only the non-client part, i.e. the scrollbars).
+        theme::style(self.list, self.dark, "ItemsView", "Explorer");
+        if self.dark {
+            THEME_HOLD.store(true, Ordering::Relaxed);
+            theme::style(self.list, true, "DarkMode_Explorer", "");
+            THEME_HOLD.store(false, Ordering::Relaxed);
         }
         sm(self.list, LVM_SETBKCOLOR, 0, p.bg.0 as isize);
         sm(self.list, LVM_SETTEXTBKCOLOR, 0, p.bg.0 as isize);
@@ -963,6 +1006,8 @@ impl App {
         }
         if !self.tree.is_invalid() {
             sm(self.tree, TVM_SETITEMHEIGHT, self.s(24) as usize, 0);
+            // A small indent per level (Explorer's navigation pane does the same) keeps deep paths in view.
+            sm(self.tree, TVM_SETINDENT, self.s(12) as usize, 0);
         }
         // Row height of the details view (22px at 96 dpi, like Explorer): a ListView row is as tall as
         // its small image list, so the list gets its own image list with taller cells and the system
@@ -1413,16 +1458,16 @@ impl App {
     }
 
     unsafe fn set_title(&mut self) {
-        let app = if !self.title.is_empty() {
+        let text = if !self.pick {
+            format!("{} - {}", self.t.title, tr("Files"))
+        } else if !self.title.is_empty() {
             self.title.clone()
-        } else if !self.pick {
-            tr("Files").to_string()
         } else if self.save {
             tr("Save As").to_string()
         } else {
             tr("Open").to_string()
         };
-        self.set_text(self.hwnd, &format!("{} - {}", self.t.title, app));
+        self.set_text(self.hwnd, &text);
     }
 
     /// Navigate to a folder (or to the parent of a file, selecting it). Returns false if it does not exist.
@@ -1436,7 +1481,7 @@ impl App {
         if !is_pc(&p) {
             match attrs(&p) {
                 None => {
-                    gcore::msg_box(Some(self.hwnd), &tr1("Cannot open '{}'.\nThe location does not exist or is not accessible.", &p), tr("Files"), MB_OK | MB_ICONWARNING);
+                    self.msg(&tr1("Cannot open '{}'.\nThe location does not exist or is not accessible.", &p), tr("Files"), MB_OK | MB_ICONWARNING);
                     return false;
                 }
                 Some(a) if a & A_DIR == 0 => {
@@ -1969,7 +2014,7 @@ impl App {
             Some(_) => {}
             None if self.save => {
                 if !parent(&p).is_some_and(|d| attrs(&d).is_some_and(|a| a & A_DIR != 0)) {
-                    gcore::msg_box(Some(self.hwnd), &tr1("The folder for '{}' does not exist.", &p), title, MB_OK | MB_ICONWARNING);
+                    self.msg(&tr1("The folder for '{}' does not exist.", &p), title, MB_OK | MB_ICONWARNING);
                     return;
                 }
                 if !leaf(&p).contains('.') && !self.def_ext.is_empty() {
@@ -1977,13 +2022,13 @@ impl App {
                 }
             }
             None => {
-                gcore::msg_box(Some(self.hwnd), &tr1("'{}'\nFile not found.", &p), title, MB_OK | MB_ICONWARNING);
+                self.msg(&tr1("'{}'\nFile not found.", &p), title, MB_OK | MB_ICONWARNING);
                 return;
             }
         }
         if self.save && attrs(&p).is_some() {
             let q = tr1("'{}' already exists.\nDo you want to replace it?", leaf(&p));
-            if gcore::msg_box(Some(self.hwnd), &q, title, MB_YESNO | MB_ICONWARNING | MB_DEFBUTTON2) != IDYES {
+            if self.msg(&q, title, MB_YESNO | MB_ICONWARNING | MB_DEFBUTTON2) != IDYES {
                 return;
             }
         }
@@ -2075,7 +2120,7 @@ impl App {
             std::fs::OpenOptions::new().write(true).create_new(true).open(&full).is_ok()
         };
         if !ok {
-            gcore::msg_box(Some(self.hwnd), tr("Cannot create a new item here."), tr("Files"), MB_OK | MB_ICONWARNING);
+            self.msg(tr("Cannot create a new item here."), tr("Files"), MB_OK | MB_ICONWARNING);
             return;
         }
         if !self.t.query.is_empty() {
@@ -2538,7 +2583,7 @@ impl App {
     unsafe fn do_rename(&mut self) {
         let Some((from, new)) = self.rename_job.take() else { return };
         if new.chars().any(|c| "\\/:*?\"<>|".contains(c)) {
-            gcore::msg_box(Some(self.hwnd), tr("A file name can't contain any of these characters:\n\\ / : * ? \" < > |"), tr("Rename"), MB_OK | MB_ICONWARNING);
+            self.msg(tr("A file name can't contain any of these characters:\n\\ / : * ? \" < > |"), tr("Rename"), MB_OK | MB_ICONWARNING);
             return;
         }
         let Some(dir) = parent(&from) else { return };
@@ -2683,6 +2728,11 @@ impl App {
             let _ = DestroyWindow(self.hwnd);
             return;
         }
+        let gone = if i == self.cur { self.t.path.clone() } else { self.tabs[i].path.clone() };
+        self.closed.push(gone);
+        if self.closed.len() > 20 {
+            self.closed.remove(0);
+        }
         if i == self.cur {
             self.tab_leave();
             let next = if i + 1 < self.tabs.len() { i + 1 } else { i - 1 };
@@ -2761,6 +2811,9 @@ impl App {
         if !ours {
             return false;
         }
+        if in_addr && !alt && !ctrl && self.sugg_key(vk) {
+            return true;
+        }
         if alt && !ctrl {
             match vk {
                 VK_LEFT => self.back(),
@@ -2780,6 +2833,12 @@ impl App {
             match vk {
                 VK_L => self.addr_begin_edit(),
                 VK_F | VK_E => self.focus_edit(self.search),
+                VK_T if shift => {
+                    // Reopen the tab closed last.
+                    if let Some(p) = self.closed.pop() {
+                        self.tab_new(&p, true);
+                    }
+                }
                 VK_T => self.tab_new(PC, true),
                 VK_W if !self.pick => self.tab_close(self.cur),
                 VK_TAB if self.tabs.len() > 1 => {
@@ -2886,6 +2945,166 @@ impl App {
             self.hot = chrome::zone_by_name(&o.hot);
             let _ = InvalidateRect(Some(self.hwnd), None, false);
         }
+        if !o.script.is_empty() {
+            self.script = o.script.split(';').rev().map(|s| s.trim().to_string()).filter(|s| !s.is_empty()).collect();
+            SetTimer(Some(self.hwnd), T_SCRIPT, 350, None);
+        }
+    }
+
+    /// One command of a `--do` script. This is how the app is exercised without any mouse or keyboard input.
+    unsafe fn script_step(&mut self) {
+        let Some(cmd) = self.script.pop() else {
+            let _ = KillTimer(Some(self.hwnd), T_SCRIPT);
+            return;
+        };
+        let (name, arg) = match cmd.split_once(':') {
+            Some((n, a)) => (n, a.to_string()),
+            None => (cmd.as_str(), String::new()),
+        };
+        let num = arg.parse::<usize>().unwrap_or(0);
+        match name {
+            "ok" => self.pick_accept(),
+            "cancel" => self.pick_cancel(),
+            "quit" => {
+                let _ = DestroyWindow(self.hwnd);
+            }
+            "tab" => self.tab_switch(num),
+            "close" => self.tab_close(num),
+            "newtab" => self.tab_new(PC, true),
+            "dup" => self.tab_new(&self.t.path.clone(), true),
+            "bgtab" => self.tab_new(&arg, false),
+            "up" => self.up(),
+            "back" => self.back(),
+            "fwd" => self.forward(),
+            "refresh" => self.refresh(),
+            "go" => {
+                self.go(&arg, true);
+            }
+            "crumb" => {
+                let p = self.crumbs.get(num).map(|c| c.path.clone()).unwrap_or_default();
+                self.go(&p, true);
+            }
+            "view" => self.set_view(num),
+            "sort" => self.set_sort(num as i32, num as i32 == self.t.sort_col && !self.t.sort_desc),
+            "hidden" => self.toggle_hidden(),
+            "preview" => self.toggle_preview(),
+            "selall" => self.select_all(),
+            "invert" => self.invert_sel(),
+            "sel" => {
+                if let Some(vi) = self.find_name(&arg) {
+                    self.select(vi, true);
+                    sm(self.list, LVM_ENSUREVISIBLE, vi, 0);
+                }
+            }
+            "open" => self.open_sel(),
+            "newfolder" => self.new_item(true),
+            "newtext" => self.new_item(false),
+            "rename" => self.rename(),
+            "renameto" => {
+                // Finish an inline rename with a new name, as typing + Enter would.
+                let edit = HWND(sm(self.list, LVM_GETEDITCONTROL, 0, 0) as *mut c_void);
+                if !edit.is_invalid() {
+                    self.set_text(edit, &arg);
+                    sm(self.list, LVM_CANCELEDITLABEL, 0, 0);
+                    let vi = sm(self.list, LVM_GETNEXTITEM, usize::MAX, LVNI_SELECTED as isize);
+                    if vi >= 0 {
+                        self.rename_job = Some((self.vpath(vi as usize), arg.clone()));
+                        self.do_rename();
+                    }
+                }
+            }
+            "search" => {
+                self.set_text(self.search, &arg);
+                self.search_start();
+            }
+            "find" => self.set_text(self.search, &arg),
+            "clear" => self.set_text(self.search, ""),
+            "addr" => self.addr_begin_edit(),
+            "type" => {
+                // Type into the address box (autocomplete reacts as it does to real typing).
+                self.addr_begin_edit();
+                self.set_text(self.addr, &arg);
+                let n = arg.encode_utf16().count();
+                sm(self.addr, EM_SETSEL, n, n as isize);
+            }
+            "key" => {
+                // A navigation key in the focused control: down, up, tab, esc, enter.
+                let vk = match arg.as_str() {
+                    "down" => VK_DOWN,
+                    "up" => VK_UP,
+                    "tab" => VK_TAB,
+                    "esc" => VK_ESCAPE,
+                    _ => VK_RETURN,
+                };
+                let m = MSG { hwnd: GetFocus(), message: WM_KEYDOWN, wParam: WPARAM(vk.0 as usize), ..Default::default() };
+                if !self.pretranslate(&m) {
+                    DispatchMessageW(&m);
+                }
+            }
+            "addrgo" => {
+                self.addr_begin_edit();
+                self.set_text(self.addr, &arg);
+                let text = self.get_text(self.addr);
+                self.go(&text, true);
+            }
+            "pin" => self.pin(&arg),
+            "unpin" => self.unpin(&arg),
+            "expand" => self.tree_expand_path(&arg),
+            "treesel" => {
+                // Select a tree node by path as a mouse click would.
+                self.tree_click_path(&arg);
+            }
+            "filter" => {
+                self.filter_i = num.min(self.filters.len().saturating_sub(1));
+                self.pick_apply_filter();
+                self.build_view();
+                self.apply_view(false);
+            }
+            "name" => self.set_text(self.name, &arg),
+            "hot" => {
+                self.hot = chrome::zone_by_name(&arg);
+                let _ = InvalidateRect(Some(self.hwnd), None, false);
+            }
+            "size" => {
+                // "size:W,H" resizes the window (no activation).
+                let v: Vec<i32> = arg.split(',').filter_map(|s| s.parse().ok()).collect();
+                if v.len() == 2 {
+                    let _ = SetWindowPos(self.hwnd, None, 0, 0, v[0], v[1], SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE);
+                }
+            }
+            "dump" => self.dump(&arg),
+            "dnd" => {
+                let v: Vec<&str> = arg.split('|').collect();
+                if v.len() == 3 {
+                    let e = dnd::self_test(self, v[0], v[1], v[2].parse().unwrap_or(0));
+                    self.test_note.push_str(&format!("dnd {}->{} effect={e}; ", leaf(v[0]), v[1]));
+                }
+            }
+            _ => {}
+        }
+    }
+
+    /// Write the visible state to a text file, for assertions in scripted tests.
+    unsafe fn dump(&mut self, file: &str) {
+        self.update_status();
+        let mut s = String::new();
+        let sel: Vec<String> = self.selected().into_iter().take(20).map(|vi| self.vpath(vi)).collect();
+        s.push_str(&format!("path={}\nshown={}\ntitle={}\n", self.t.path, self.t.shown, self.t.title));
+        s.push_str(&format!("items={}\nentries={}\nnsel={}\nsel={}\n", self.t.view.len(), self.t.entries.len(), self.nsel, sel.join("|")));
+        s.push_str(&format!("smode={}\nsearching={}\nloading={}\nerr={}\n", self.t.smode, self.t.searching, self.t.loading, self.t.err));
+        s.push_str(&format!("status={}|{}|{}\n", self.status[0], self.status[1], self.status[2]));
+        s.push_str(&format!("hist={}\nhpos={}\n", self.t.hist.join("|"), self.t.hpos));
+        let tabs: Vec<String> = (0..self.tabs.len()).map(|i| if i == self.cur { format!("*{}", self.t.path) } else { self.tabs[i].path.clone() }).collect();
+        s.push_str(&format!("tabs={}\ncur={}\n", tabs.join("|"), self.cur));
+        s.push_str(&format!("crumbs={}\n", self.crumbs.iter().map(|c| c.label.clone()).collect::<Vec<_>>().join(" > ")));
+        s.push_str(&format!("pins={}\n", self.pins.join("|")));
+        s.push_str(&format!("tree={}\ntreenodes={}\n", self.tree_selected_path(), self.tnodes.len()));
+        s.push_str(&format!("tiles={}\nvmode={}\nhidden={}\npreview={}\n", self.tiles.len(), self.vmode, self.show_hidden, self.pv_on));
+        s.push_str(&format!("cols={:?}\nzones={}\nthumbs={}\n", (0..5).map(|i| sm(self.list, LVM_GETCOLUMNWIDTH, i, 0)).collect::<Vec<_>>(), self.zones.len(), self.thumbs.len()));
+        s.push_str(&format!("note={}\n", self.test_note));
+        let first: Vec<String> = (0..self.t.view.len().min(5)).map(|vi| leaf(&self.vpath(vi)).to_string()).collect();
+        s.push_str(&format!("first={}\n", first.join("|")));
+        let _ = std::fs::write(file, s);
     }
 }
 
@@ -2916,6 +3135,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                     let _ = InvalidateRect(Some(hwnd), Some(&a.lay.pick), false);
                 }
                 ID_ADDR if code == EN_KILLFOCUS => a.addr_end_edit(),
+                ID_ADDR if code == EN_CHANGE => a.sugg_update(),
                 _ => {}
             }
             LRESULT(0)
@@ -3037,6 +3257,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                     let _ = KillTimer(Some(hwnd), T_TREESEL);
                     a.tree_go_selected();
                 }
+                T_SCRIPT => a.script_step(),
                 T_LOADING => {
                     let _ = KillTimer(Some(hwnd), T_LOADING);
                     if a.t.loading {
@@ -3119,8 +3340,9 @@ fn main() {
             Some(false) => 3,
             None => 1,
         });
-        gcore::register_class("GopherFiles", wndproc, WNDCLASS_STYLES(0));
+        gcore::register_class("GopherFiles", wndproc, CS_DBLCLKS);
         gcore::register_class("GopherHome", home::home_proc, CS_DBLCLKS);
+        gcore::register_class("GopherSuggest", suggest::sugg_proc, CS_DROPSHADOW);
         let test = std::env::var("GFILES_TEST").is_ok();
         let d = GetDpiForSystem().max(96) as i32;
         let (mut cw, mut ch) = (1100 * d / 96, 700 * d / 96);
@@ -3180,7 +3402,10 @@ fn main() {
             a.set_text(a.name, &opts.name);
         }
         // SW_SHOWDEFAULT honours the show state requested by whoever launched us.
-        let _ = ShowWindow(hwnd, SW_SHOWDEFAULT);
+        // (GFILES_TEST=hide: scripted test runs never put a window on the screen.)
+        if std::env::var("GFILES_TEST").as_deref() != Ok("hide") {
+            let _ = ShowWindow(hwnd, SW_SHOWDEFAULT);
+        }
         if maximize && IsWindowVisible(hwnd).as_bool() && !IsIconic(hwnd).as_bool() {
             let _ = ShowWindow(hwnd, SW_MAXIMIZE);
         }

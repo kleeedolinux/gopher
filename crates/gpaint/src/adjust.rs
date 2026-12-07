@@ -152,7 +152,7 @@ pub fn apply(adj: &Adjust, s: &mut Surface) -> bool {
         Adjust::Levels(b, w, g) => apply_lut(s, &levels_lut(b, w, g)),
         Adjust::Blur(r) => return blur(s, r.clamp(1, 100)),
         Adjust::Sharpen(amount) => return sharpen(s, amount.clamp(1, 300)),
-        Adjust::ColorToAlpha(rgb, tol) => color_to_alpha(s, rgb, tol.clamp(0, 100)),
+        Adjust::ColorToAlpha(rgb, tol) => return color_to_alpha(s, rgb, tol.clamp(0, 100)),
     }
     true
 }
@@ -267,31 +267,66 @@ fn sharpen(s: &mut Surface, amount: i32) -> bool {
     true
 }
 
-/// Make `rgb` transparent. Pixels within the tolerance vanish; pixels just beyond it become
-/// partly transparent and are "un-mixed" from the target colour, so anti-aliased edges that
-/// were blended with the removed background come out clean instead of haloed.
-fn color_to_alpha(s: &mut Surface, rgb: u32, tol: i32) {
-    let t = tol as f32 * 2.55;
-    let feather = (t * 0.75).max(24.0);
-    let tc = [((rgb >> 16) & 255) as f32, ((rgb >> 8) & 255) as f32, (rgb & 255) as f32];
-    for p in s.px.iter_mut() {
-        let a = *p >> 24;
-        if a == 0 {
-            continue;
-        }
-        let c = [((*p >> 16) & 255) as f32, ((*p >> 8) & 255) as f32, (*p & 255) as f32];
-        let d = (c[0] - tc[0]).abs().max((c[1] - tc[1]).abs()).max((c[2] - tc[2]).abs());
-        if d <= t {
-            *p = 0;
-            continue;
-        }
-        let k = ((d - t) / feather).min(1.0);
-        if k >= 1.0 {
-            continue;
-        }
-        // c = target * (1 - k) + c' * k  =>  c' = target + (c - target) / k
-        let q = |i: usize| (tc[i] + (c[i] - tc[i]) / k + 0.5).clamp(0.0, 255.0) as u32;
-        let na = (a as f32 * k + 0.5) as u32;
-        *p = if na == 0 { 0 } else { na << 24 | q(0) << 16 | q(1) << 8 | q(2) };
+/// Make `rgb` transparent. Pixels within the tolerance of it vanish. Pixels next to the removed
+/// area (the anti-aliased rim, where the picture was blended with that background) are
+/// "un-mixed": the nearest solid colour within two pixels is taken as the true foreground,
+/// the pixel's alpha becomes its share of that foreground and its colour is restored to it.
+/// The result has clean edges on any new background instead of a halo of the old one.
+fn color_to_alpha(s: &mut Surface, rgb: u32, tol: i32) -> bool {
+    let (w, h) = (s.w as usize, s.h as usize);
+    let t = (tol as f32 * 2.55).round() as u32;
+    let tc = [(rgb >> 16) & 255, (rgb >> 8) & 255, rgb & 255];
+    let dist_of = |p: u32| ((p >> 16) & 255).abs_diff(tc[0]).max(((p >> 8) & 255).abs_diff(tc[1])).max((p & 255).abs_diff(tc[2]));
+    // Distance of every pixel from the target colour; 0 also for already transparent pixels.
+    let Some(mut dist) = try_vec(w * h, 0u8) else { return false };
+    let Some(mut gone) = try_vec(w * h, 0u8) else { return false };
+    for ((d, g), &p) in dist.iter_mut().zip(gone.iter_mut()).zip(s.px.iter()) {
+        let dd = dist_of(p);
+        *d = dd as u8;
+        *g = (p >> 24 != 0 && dd <= t) as u8;
     }
+    if !gone.iter().any(|&g| g != 0) {
+        return true;
+    }
+    let near = |v: &[u8], x: usize, y: usize, f: &mut dyn FnMut(usize)| {
+        let _ = v;
+        for yy in y.saturating_sub(2)..(y + 3).min(h) {
+            for xx in x.saturating_sub(2)..(x + 3).min(w) {
+                f(yy * w + xx);
+            }
+        }
+    };
+    for y in 0..h {
+        for x in 0..w {
+            let i = y * w + x;
+            let p = s.px[i];
+            if gone[i] != 0 {
+                s.px[i] = 0;
+                continue;
+            }
+            let a = p >> 24;
+            if a == 0 {
+                continue;
+            }
+            // Rim pixel? Look for removed neighbours and the strongest foreground nearby.
+            let (mut touches, mut fg) = (false, dist[i]);
+            near(&gone, x, y, &mut |j| {
+                if gone[j] != 0 {
+                    touches = true;
+                } else if s.px[j] >> 24 != 0 {
+                    fg = fg.max(dist[j]);
+                }
+            });
+            let d = dist[i] as u32;
+            if !touches || fg as u32 <= d || d == 0 {
+                continue;
+            }
+            // p = target * (1 - k) + foreground * k  with  k = d / fg.
+            let k = d as f32 / fg as f32;
+            let q = |sh: u32, tv: u32| (tv as f32 + (((p >> sh) & 255) as f32 - tv as f32) / k + 0.5).clamp(0.0, 255.0) as u32;
+            let na = (a as f32 * k + 0.5) as u32;
+            s.px[i] = if na == 0 { 0 } else { na << 24 | q(16, tc[0]) << 16 | q(8, tc[1]) << 8 | q(0, tc[2]) };
+        }
+    }
+    true
 }

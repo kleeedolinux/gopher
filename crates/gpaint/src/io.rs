@@ -42,6 +42,7 @@ pub enum Fmt {
     Bmp,
     Gif,
     Tiff,
+    Psd,
     Gpaint,
 }
 
@@ -54,6 +55,7 @@ impl Fmt {
             "bmp" | "dib" => Fmt::Bmp,
             "gif" => Fmt::Gif,
             "tif" | "tiff" => Fmt::Tiff,
+            "psd" => Fmt::Psd,
             "gpaint" => Fmt::Gpaint,
             _ => return None,
         })
@@ -61,7 +63,7 @@ impl Fmt {
 
     /// Can the format store an alpha channel?
     pub fn has_alpha(self) -> bool {
-        matches!(self, Fmt::Png | Fmt::Tiff | Fmt::Gif | Fmt::Gpaint)
+        matches!(self, Fmt::Png | Fmt::Tiff | Fmt::Gif | Fmt::Psd | Fmt::Gpaint)
     }
 
     pub fn ext(self) -> &'static str {
@@ -71,6 +73,7 @@ impl Fmt {
             Fmt::Bmp => "bmp",
             Fmt::Gif => "gif",
             Fmt::Tiff => "tif",
+            Fmt::Psd => "psd",
             Fmt::Gpaint => "gpaint",
         }
     }
@@ -166,14 +169,18 @@ pub fn decode_bytes(data: &[u8]) -> Option<Surface> {
 /// Open any supported file as a document: `.gpaint` natively, everything else through WIC.
 /// Returns the document and, for recovery files, the stored original path.
 pub fn open_document(path: &str) -> Result<(Document, String), String> {
-    let is_native = std::fs::File::open(path).ok().and_then(|mut f| {
+    let magic = std::fs::File::open(path).ok().and_then(|mut f| {
         use std::io::Read;
         let mut m = [0u8; 8];
-        f.read_exact(&mut m).ok().map(|_| &m == format::MAGIC)
+        f.read_exact(&mut m).ok().map(|_| m)
     });
-    if is_native == Some(true) {
+    if magic.as_ref() == Some(format::MAGIC) {
         let data = std::fs::read(path).map_err(|e| e.to_string())?;
         return format::decode(&data).map_err(|e| format!("This gpaint file cannot be read: {e}."));
+    }
+    if magic.is_some_and(|m| crate::psd::is_psd(&m)) {
+        let data = std::fs::read(path).map_err(|e| e.to_string())?;
+        return crate::psd::decode(&data).map(|d| (d, String::new())).map_err(|e| format!("This Photoshop file cannot be read: {e}."));
     }
     let s = load_image(path)?;
     let doc = Document::from_surface(&s).ok_or("Not enough memory to open this image.")?;
@@ -219,7 +226,7 @@ unsafe fn encode_inner(s: &Surface, fmt: Fmt, quality: u8, sink: Sink) -> gcore:
         Fmt::Bmp => GUID_ContainerFormatBmp,
         Fmt::Gif => GUID_ContainerFormatGif,
         Fmt::Tiff => GUID_ContainerFormatTiff,
-        Fmt::Gpaint => return Err(fail()),
+        Fmt::Gpaint | Fmt::Psd => return Err(fail()),
     };
     let enc = f.CreateEncoder(&container, std::ptr::null())?;
     enc.Initialize(&stream, WICBitmapEncoderNoCache)?;
@@ -303,7 +310,7 @@ unsafe fn encode_inner(s: &Surface, fmt: Fmt, quality: u8, sink: Sink) -> gcore:
             }
             frame.WriteSource(&conv, std::ptr::null())?;
         }
-        Fmt::Gpaint => return Err(fail()),
+        Fmt::Gpaint | Fmt::Psd => return Err(fail()),
     }
     frame.Commit()?;
     enc.Commit()?;
@@ -386,6 +393,10 @@ pub fn flat_surface(doc: &Document) -> Option<Surface> {
 pub fn save_document(doc: &Document, path: &str, fmt: Fmt, quality: u8, matte: u32) -> Result<(), String> {
     if fmt == Fmt::Gpaint {
         return save_gpaint(doc, path, "");
+    }
+    if fmt == Fmt::Psd {
+        let data = crate::psd::encode(doc).ok_or("This picture cannot be written as PSD (too large, or not enough memory).")?;
+        return write_atomic(path, &data);
     }
     let oom = "Not enough memory to save.";
     let mut s = flat_surface(doc).ok_or(oom)?;

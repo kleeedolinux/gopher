@@ -636,6 +636,19 @@ impl App {
         sm(self.tree, TVM_SELECTITEM, TVGN_DROPHILITE as usize, item.0);
     }
 
+    pub unsafe fn tree_selected_path(&self) -> String {
+        self.node(self.next(TVGN_CARET, HTREEITEM(0))).map(|n| n.path.clone()).unwrap_or_default()
+    }
+
+    /// Test hook: select the node of `path` and navigate, as a click on it does.
+    pub unsafe fn tree_click_path(&mut self, path: &str) {
+        let found = self.tnodes.values().map(|&h| HTREEITEM(h)).find(|&h| self.node(h).is_some_and(|n| eq_ci(&n.path, path)));
+        if let Some(item) = found {
+            sm(self.tree, TVM_SELECTITEM, TVGN_CARET as usize, item.0);
+            self.tree_go_selected();
+        }
+    }
+
     /// Test switch `--expand <path>`: expand the node of `path` (waits for it to appear).
     pub unsafe fn tree_expand_path(&mut self, path: &str) {
         let found = self.tnodes.values().map(|&h| HTREEITEM(h)).find(|&h| self.node(h).is_some_and(|n| eq_ci(&n.path, path) && n.kind != K_PIN));

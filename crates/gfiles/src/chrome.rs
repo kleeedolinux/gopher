@@ -29,6 +29,7 @@ const M_TAB_NEW: usize = 3100;
 const M_TAB_DUP: usize = 3101;
 const M_TAB_CLOSE: usize = 3102;
 const M_TAB_OTHERS: usize = 3103;
+const M_TAB_REOPEN: usize = 3104;
 const M_ADDR_COPY: usize = 3110;
 const M_ADDR_EDIT: usize = 3111;
 
@@ -687,6 +688,14 @@ impl App {
         Z::None
     }
 
+    /// Index of the tab under a client point.
+    pub fn tab_at(&self, x: i32, y: i32) -> Option<usize> {
+        match self.hit(x, y) {
+            Z::Tab(i) | Z::TabClose(i) => Some(i as usize),
+            _ => None,
+        }
+    }
+
     /// Band of the window a zone lives in (what to repaint when its state changes).
     fn band(&self, z: Z) -> RECT {
         match z {
@@ -814,8 +823,18 @@ impl App {
                 }
             }
             WM_MBUTTONDOWN => {
-                if let Z::Tab(i) | Z::TabClose(i) = self.hit(x, y) {
-                    self.tab_close(i as usize);
+                if let Some(i) = self.tab_at(x, y) {
+                    self.tab_close(i);
+                } else if self.hit(x, y) == Z::None && gcore::pt_in(&self.lay.tabs, x, y) {
+                    self.tab_new(PC, true);
+                }
+            }
+            WM_LBUTTONDBLCLK => {
+                if self.hit(x, y) == Z::None && gcore::pt_in(&self.lay.tabs, x, y) {
+                    self.tab_new(PC, true);
+                } else {
+                    // The second click of a fast double click is still a click (Back, Back).
+                    return self.chrome_msg(WM_LBUTTONDOWN, wp, lp);
                 }
             }
             WM_SETCURSOR => {
@@ -833,7 +852,14 @@ impl App {
             WM_TIMER => match wp.0 {
                 T_TIP => {
                     let _ = KillTimer(Some(self.hwnd), T_TIP);
-                    self.tip_show();
+                    if self.tip_z != Z::None {
+                        self.tip_hide();
+                    } else {
+                        self.tip_show();
+                        if self.tip_z != Z::None {
+                            SetTimer(Some(self.hwnd), T_TIP, 8000, None);
+                        }
+                    }
                 }
                 T_HOLD => {
                     // Long press on Back / Forward opens the history menu.
@@ -1063,6 +1089,7 @@ impl App {
         let m = Menu::new();
         m.item(M_TAB_NEW, &format!("{}\tCtrl+T", tr("New tab")), false, false);
         m.item(M_TAB_DUP, tr("Duplicate tab"), false, false);
+        m.item(M_TAB_REOPEN, &format!("{}\tCtrl+Shift+T", tr("Reopen closed tab")), false, self.closed.is_empty());
         m.sep();
         m.item(M_TAB_CLOSE, &format!("{}\tCtrl+W", tr("Close tab")), false, false);
         m.item(M_TAB_OTHERS, tr("Close other tabs"), false, self.tabs.len() < 2);
@@ -1072,6 +1099,11 @@ impl App {
                 let p = if i == self.cur { self.t.path.clone() } else { self.tabs[i].path.clone() };
                 self.tab_switch(i);
                 self.tab_new(&p, true);
+            }
+            M_TAB_REOPEN => {
+                if let Some(p) = self.closed.pop() {
+                    self.tab_new(&p, true);
+                }
             }
             M_TAB_CLOSE => self.tab_close(i),
             M_TAB_OTHERS => {
@@ -1220,7 +1252,9 @@ impl App {
         if !self.addr_edit {
             self.addr_edit = true;
             let text = if is_pc(&self.t.path) { self.pc_name.clone() } else { self.t.path.clone() };
+            self.sugg_mute = true;
             self.set_text(self.addr, &text);
+            self.sugg_mute = false;
             self.place_addr_edit();
             let _ = ShowWindow(self.addr, SW_SHOW);
             let _ = InvalidateRect(Some(self.hwnd), Some(&self.lay.nav), false);
@@ -1229,6 +1263,7 @@ impl App {
     }
 
     pub unsafe fn addr_end_edit(&mut self) {
+        self.sugg_hide();
         if self.addr_edit {
             self.addr_edit = false;
             let _ = ShowWindow(self.addr, SW_HIDE);

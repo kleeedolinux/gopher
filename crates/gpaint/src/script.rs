@@ -443,6 +443,14 @@ fn step(ed: &mut Editor, cmd: &str, a: &[&str], rest: &str) -> Result<(), String
                 return Err(format!("{} layers", ed.doc.layers.len()));
             }
         }
+        "expect_layer" => {
+            let i = a.first().copied().ok_or_else(bad)?;
+            let want = rest[i.len()..].trim();
+            let got = ed.doc.layers.get(i.parse::<usize>().map_err(|_| bad())?).map(|l| l.name.clone()).unwrap_or_default();
+            if got != want {
+                return Err(format!("layer is named {got:?}"));
+            }
+        }
         "expect_modified" => {
             if ed.modified() != (a.first().copied() == Some("1")) {
                 return Err(format!("modified = {}", ed.modified()));

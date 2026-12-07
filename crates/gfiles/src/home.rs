@@ -199,7 +199,10 @@ impl App {
             self.home_select(0);
             return;
         }
-        let cur = self.tiles[self.home_sel as usize].r;
+        let Some(cur) = self.tiles.get(self.home_sel as usize).map(|t| t.r) else {
+            self.home_select(0);
+            return;
+        };
         let (cx, cy) = ((cur.left + cur.right) / 2, (cur.top + cur.bottom) / 2);
         let mut best: Option<(i64, usize)> = None;
         for (i, t) in self.tiles.iter().enumerate() {

@@ -16,6 +16,7 @@ mod fill;
 mod format;
 mod geom;
 mod io;
+mod psd;
 mod px;
 mod raster;
 mod script;
@@ -27,6 +28,8 @@ mod xform;
 
 #[cfg(test)]
 mod tests;
+#[cfg(test)]
+mod tests2;
 
 /// Command line. Normal use is `gpaint.exe [file]`; the rest are hidden test switches.
 #[derive(Default)]
@@ -52,6 +55,10 @@ pub struct Args {
     pub layers: Option<u32>,
     /// `--size WxH`: initial canvas size.
     pub size: Option<(i32, i32)>,
+    /// `--theme dark|light`: ignore the system setting (for screenshots).
+    pub theme: Option<bool>,
+    /// `--offscreen`: place the window outside the visible desktop (automated tests).
+    pub offscreen: bool,
 }
 
 fn parse_args() -> Args {
@@ -64,10 +71,12 @@ fn parse_args() -> Args {
             "--log" => a.log = it.next(),
             "--hidden" => a.hidden = true,
             "--noactivate" => a.noactivate = true,
+            "--offscreen" => a.offscreen = true,
             "--bench" => a.bench = it.next(),
             "--startlog" => a.startlog = it.next(),
             "--ui" => a.ui = it.next(),
             "--layers" => a.layers = it.next().and_then(|v| v.parse().ok()),
+            "--theme" => a.theme = it.next().map(|v| v == "dark"),
             "--size" => {
                 a.size = it.next().and_then(|v| {
                     let (w, h) = v.split_once(['x', 'X'])?;
