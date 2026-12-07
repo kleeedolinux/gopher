@@ -1,4 +1,6 @@
 //! Start menu: left rail, alphabetical app list with type-to-search, pinned tiles.
+use crate::anim::{Fade, T_FADE};
+use crate::icons::Img;
 use crate::taskbar;
 use crate::ui::*;
 use gcore::windows::Win32::Foundation::*;
@@ -15,24 +17,16 @@ struct Item {
     lname: String,
     /// Shortcut path, or the folder's directory.
     path: String,
-    icon: Option<HICON>,
+    /// Rendered at the list's icon size, lazily, only for rows that are actually drawn.
+    icon: Option<Img>,
     is_folder: bool,
     children: Vec<Item>,
     open: bool,
 }
 
 impl Item {
-    fn icon(&mut self) -> HICON {
-        // Icons are loaded lazily, only for rows that are actually drawn.
-        let path = &self.path;
-        *self.icon.get_or_insert_with(|| gcore::icon_for(path, false))
-    }
     fn free_icons(&mut self) {
-        if let Some(i) = self.icon.take() {
-            unsafe {
-                let _ = DestroyIcon(i);
-            }
-        }
+        self.icon = None;
         self.children.iter_mut().for_each(Item::free_icons);
     }
 }
@@ -90,7 +84,13 @@ pub struct Sm {
     f_chev: HFONT,
     f_tile: HFONT,
     tracking: bool,
+    /// Click-outside watcher, installed only while the menu is open without the foreground.
+    mhook: Option<HHOOK>,
+    fade: Fade,
 }
+
+/// Posted by the click-outside watcher.
+const WM_DISMISS: u32 = WM_APP + 2;
 
 static mut SM: Option<Sm> = None;
 fn st() -> Option<&'static mut Sm> {
@@ -309,7 +309,7 @@ fn ensure_visible(s: &mut Sm) {
     let g = geo(s);
     let (top, view) = (i as i32 * g.row_h, g.list.bottom - g.list.top);
     if top < s.scroll {
-        s.scroll = top - if i > 0 && matches!(s.rows[i - 1], Row::Header(_)) { g.row_h } else { 0 };
+        s.scroll = top - if i > 0 && matches!(s.rows.get(i - 1), Some(Row::Header(_))) { g.row_h } else { 0 };
     } else if top + g.row_h > s.scroll + view {
         s.scroll = top + g.row_h - view;
     }
@@ -324,7 +324,7 @@ fn move_sel(s: &mut Sm, dir: i32) {
         if i < 0 || i >= n {
             return;
         }
-        if !matches!(s.rows[i as usize], Row::Header(_)) {
+        if !matches!(s.rows.get(i as usize), Some(Row::Header(_)) | None) {
             s.sel = Some(i as usize);
             ensure_visible(s);
             return;
@@ -362,24 +362,16 @@ unsafe fn launch_tile(i: usize) {
     hide();
     match i {
         0 => open_files(&home()),
-        1 => {
-            gcore::open(&gcore::sibling("gview.exe"));
-        }
+        1 => photos(),
         2 => open_terminal(),
         3 => {
             gcore::open("ms-settings:");
         }
-        4 => {
-            gcore::open("taskmgr.exe");
-        }
+        4 => task_manager(),
         5 => {
             gcore::open("control.exe");
         }
-        6 => {
-            if !run_sibling("gnote.exe", "") {
-                gcore::open("notepad.exe");
-            }
-        }
+        6 => notepad(),
         7 => {
             gcore::open("calc.exe");
         }
@@ -404,7 +396,7 @@ unsafe fn rail_click(s: &mut Sm, i: usize) {
             }
             match id {
                 1..=5 => power_action(id),
-                6 => crate::exit_shell(),
+                6 => crate::exit_shell(true),
                 _ => {}
             }
         }
@@ -450,7 +442,8 @@ unsafe fn paint(s: &mut Sm) {
             break;
         }
         let r = rect(g.list.left, top, g.list.right, top + g.row_h);
-        match s.rows[i] {
+        let Some(row) = s.rows.get(i).copied() else { break };
+        match row {
             Row::Header(c) => {
                 SelectObject(dc, s.f_head.into());
                 text(dc, &c.to_string(), &rect(r.left + x(16), r.top, r.right, r.bottom), FG_DIM, DT_LEFT | DT_VCENTER | DT_SINGLELINE);
@@ -465,8 +458,13 @@ unsafe fn paint(s: &mut Sm) {
                 // Shortcuts inside an expanded folder are indented, like the original.
                 let indent = if matches!(row, Row::Child(..)) && s.query.is_empty() { x(28) } else { 0 };
                 let Some(item) = row_item(s, row) else { continue };
-                let (icon, name, folder, open) = (item.icon(), item.name.clone(), item.is_folder, item.open);
-                let _ = DrawIconEx(dc, r.left + x(12) + indent, r.top + (g.row_h - isz) / 2, icon, isz, isz, 0, None, DI_NORMAL);
+                if item.icon.as_ref().map(|i| i.size) != Some(isz) {
+                    item.icon = Img::from_file(&item.path, isz); // exact size: painted 1:1
+                }
+                if let Some(img) = &item.icon {
+                    img.draw(dc, r.left + x(12) + indent, r.top + (g.row_h - isz) / 2);
+                }
+                let (name, folder, open) = (item.name.clone(), item.is_folder, item.open);
                 let right = r.right - if folder { x(36) } else { x(8) };
                 text(dc, &name, &rect(r.left + x(48) + indent, r.top, right, r.bottom), FG, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
                 if folder {
@@ -525,8 +523,24 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
             LRESULT(0)
         }
         WM_ERASEBKGND => LRESULT(1),
+        WM_TIMER if wp.0 == T_FADE => {
+            if s.fade.tick().1 {
+                after_hide(s);
+            }
+            LRESULT(0)
+        }
         WM_ACTIVATE => {
             if wp.0 & 0xffff == 0 {
+                hide();
+            }
+            LRESULT(0)
+        }
+        WM_DISMISS => {
+            // A click outside while we never got the foreground. Ignore it while one of our
+            // own popup menus is up (its items lie outside the window).
+            let mut gi = GUITHREADINFO { cbSize: std::mem::size_of::<GUITHREADINFO>() as u32, ..Default::default() };
+            let in_menu = GetGUIThreadInfo(0, &mut gi).is_ok() && gi.flags.0 & (GUI_INMENUMODE.0 | GUI_POPUPMENUMODE.0) != 0;
+            if !in_menu {
                 hide();
             }
             LRESULT(0)
@@ -568,7 +582,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
         }
         WM_RBUTTONUP => {
             if let Hit::Row(i) = hit(s, x, y) {
-                let row = s.rows[i];
+                let Some(row) = s.rows.get(i).copied() else { return LRESULT(0) };
                 if let Some((path, folder)) = row_item(s, row).map(|it| (it.path.clone(), it.is_folder)) {
                     s.sel = Some(i);
                     redraw();
@@ -584,9 +598,10 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                             _ => {}
                         }
                     } else {
-                        match popup(hwnd, &[(1, "Open"), (2, "Run as administrator"), (0, "-"), (3, "Open file location"), (4, "Properties")], p.x, p.y, TRACK_POPUP_MENU_FLAGS(0)) {
+                        match popup(hwnd, &[(1, "Open"), (2, "Run as administrator"), (0, "-"), (5, "Pin to taskbar"), (3, "Open file location"), (4, "Properties")], p.x, p.y, TRACK_POPUP_MENU_FLAGS(0)) {
                             1 => launch_row(s, i, false),
                             2 => launch_row(s, i, true),
+                            5 => taskbar::pin_path(&path),
                             3 => {
                                 hide();
                                 open_files(&path);
@@ -651,23 +666,51 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
 }
 
 pub fn is_open() -> bool {
-    st().map(|s| unsafe { IsWindowVisible(s.hwnd).as_bool() }).unwrap_or(false)
+    st().map(|s| unsafe { IsWindowVisible(s.hwnd).as_bool() } && !s.fade.closing()).unwrap_or(false)
+}
+
+/// The menu is hidden now: an idle shell holds no icons for it (they reload lazily).
+fn after_hide(s: &mut Sm) {
+    s.apps.iter_mut().for_each(Item::free_icons);
+    want_trim();
 }
 
 pub fn hide() {
     if let Some(s) = st() {
         unsafe {
-            if IsWindowVisible(s.hwnd).as_bool() {
-                let _ = ShowWindow(s.hwnd, SW_HIDE);
-                let _ = InvalidateRect(Some(taskbar::st().hwnd), None, false);
+            if let Some(h) = s.mhook.take() {
+                let _ = UnhookWindowsHookEx(h);
+            }
+            if IsWindowVisible(s.hwnd).as_bool() && !s.fade.closing() {
+                if s.fade.hide() {
+                    after_hide(s); // no animation: hidden at once
+                }
+                taskbar::refresh_bar();
             }
         }
     }
 }
 
+/// Fallback dismissal: a low-level mouse hook that only exists while the menu is open
+/// without being the foreground window. A button press outside the menu and the bar closes it.
+unsafe extern "system" fn outside_click(code: i32, wp: WPARAM, lp: LPARAM) -> LRESULT {
+    if code >= 0 && matches!(wp.0 as u32, WM_LBUTTONDOWN | WM_RBUTTONDOWN | WM_MBUTTONDOWN) {
+        if let (Some(s), Some(m)) = (st(), (lp.0 as *const MSLLHOOKSTRUCT).as_ref()) {
+            let inside = |h: HWND| {
+                let mut r = RECT::default();
+                unsafe { GetWindowRect(h, &mut r).is_ok() && gcore::pt_in(&r, m.pt.x, m.pt.y) }
+            };
+            if !inside(s.hwnd) && !inside(taskbar::bar_hwnd()) {
+                let _ = PostMessageW(Some(s.hwnd), WM_DISMISS, WPARAM(0), LPARAM(0));
+            }
+        }
+    }
+    CallNextHookEx(None, code, wp, lp)
+}
+
 pub unsafe fn toggle() {
     let Some(s) = st() else { return };
-    if IsWindowVisible(s.hwnd).as_bool() {
+    if IsWindowVisible(s.hwnd).as_bool() && !s.fade.closing() {
         hide();
         return;
     }
@@ -678,20 +721,26 @@ pub unsafe fn toggle() {
     s.query.clear();
     build_rows(s);
     s.hover = Hit::None;
-    let tb = taskbar::st().hwnd;
+    let tb = taskbar::bar_hwnd();
     let mut tr = RECT::default();
     let _ = GetWindowRect(tb, &mut tr);
     let wd = sc(tb, 48 + 280 + 16 + 3 * 104 + 12);
     let ht = sc(tb, 620).min(tr.top - sc(tb, 40));
-    let _ = SetWindowPos(s.hwnd, Some(HWND_TOPMOST), tr.left, tr.top - ht, wd, ht, SWP_SHOWWINDOW);
-    force_foreground(s.hwnd);
-    let _ = SetFocus(Some(s.hwnd));
-    let _ = InvalidateRect(Some(tb), None, false);
+    s.fade.show(tr.left, tr.top - ht, wd, ht); // slides up while fading in
+    let _ = InvalidateRect(Some(s.hwnd), None, false);
+    if force_foreground(s.hwnd) {
+        let _ = SetFocus(Some(s.hwnd));
+    } else if s.mhook.is_none() {
+        // Opened by the Win key while another application keeps the foreground: without
+        // activation there is no deactivation to close us, so watch for a click elsewhere.
+        s.mhook = SetWindowsHookExW(WH_MOUSE_LL, Some(outside_click), Some(gcore::hinst()), 0).ok();
+    }
+    taskbar::refresh_bar();
 }
 
 pub unsafe fn create() {
     gcore::register_class("GopherStart", wndproc, CS_DROPSHADOW);
-    let hwnd = gcore::create_window("GopherStart", "Start", WS_POPUP, WS_EX_TOOLWINDOW | WS_EX_TOPMOST, rect(0, 0, 10, 10), None);
+    let hwnd = gcore::create_window("GopherStart", "Start", WS_POPUP, WS_EX_TOOLWINDOW | WS_EX_TOPMOST | WS_EX_LAYERED, rect(0, 0, 10, 10), None);
     *std::ptr::addr_of_mut!(SM) = Some(Sm {
         hwnd,
         apps: Vec::new(),
@@ -707,5 +756,7 @@ pub unsafe fn create() {
         f_chev: gcore::font(sc(hwnd, 10), 400, gcore::ICON_FACE),
         f_tile: gcore::font(sc(hwnd, 32), 400, gcore::ICON_FACE),
         tracking: false,
+        mhook: None,
+        fade: Fade::new(hwnd),
     });
 }

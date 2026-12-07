@@ -3,6 +3,7 @@
 
 mod fsops;
 mod shell;
+mod thumbs;
 
 use std::collections::{HashMap, HashSet};
 use std::ffi::c_void;
@@ -40,6 +41,8 @@ const ID_CANCEL: i32 = 32;
 
 const WM_STATUS: u32 = WM_APP + 3;
 const WM_RENAME: u32 = WM_APP + 4;
+const T_THUMB: usize = 3;
+const THUMB_BUDGET: usize = 48 << 20;
 const ST_FOC: LIST_VIEW_ITEM_STATE_FLAGS = LIST_VIEW_ITEM_STATE_FLAGS(1);
 const ST_SEL: LIST_VIEW_ITEM_STATE_FLAGS = LIST_VIEW_ITEM_STATE_FLAGS(2);
 const ST_SELFOC: LIST_VIEW_ITEM_STATE_FLAGS = LIST_VIEW_ITEM_STATE_FLAGS(3);
@@ -59,10 +62,17 @@ const M_HIDDEN: usize = 104;
 const M_TERMINAL: usize = 105;
 const M_PROPS: usize = 106;
 const M_NEWTEXT: usize = 107;
-const M_VIEW: usize = 110; // +0 large icons, +1 small icons, +2 list, +3 details
+const M_VIEW: usize = 110; // +0 extra large .. +5 details (menu order)
+const M_PREVIEW: usize = 116;
 const M_SORT: usize = 120; // +column, +4 ascending, +5 descending
-/// LVM_SETVIEW values in M_VIEW order.
-const VIEWS: [u32; 4] = [0, 2, 3, 1];
+/// View modes, smallest to largest (Ctrl+wheel order): details, list, small, medium, large, extra large.
+const MODE_NAMES: [&str; 6] = ["details", "list", "small", "medium", "large", "xlarge"];
+/// Thumbnail edge in 96-dpi pixels per mode; 0 = no thumbnails (system small icons).
+const MODE_PX: [i32; 6] = [0, 0, 0, 48, 96, 256];
+const TEXT_EXTS: [&str; 34] = [
+    ".txt", ".md", ".log", ".ini", ".cfg", ".conf", ".toml", ".json", ".xml", ".yml", ".yaml", ".csv", ".rs", ".c", ".h", ".cpp", ".hpp", ".cs", ".java", ".kt", ".go", ".py", ".js",
+    ".ts", ".html", ".css", ".sh", ".bat", ".cmd", ".ps1", ".sql", ".lock", ".gitignore", ".svg",
+];
 
 const IMAGE_EXTS: [&str; 9] = [".jpg", ".jpeg", ".png", ".bmp", ".gif", ".ico", ".tif", ".tiff", ".webp"];
 
@@ -125,6 +135,8 @@ struct Opts {
     save: bool,
     dir: String,
     filter: String,
+    view: Option<usize>,
+    preview: bool,
 }
 
 fn parse_args() -> Opts {
@@ -137,6 +149,8 @@ fn parse_args() -> Opts {
             "--save" => o.save = true,
             "--dir" => o.dir = it.next().unwrap_or_default(),
             "--filter" => o.filter = it.next().unwrap_or_default(),
+            "--view" => o.view = it.next().and_then(|v| MODE_NAMES.iter().position(|m| *m == v)),
+            "--preview" => o.preview = true,
             _ => rest.push(a),
         }
     }
@@ -193,6 +207,27 @@ fn want_dark() -> bool {
     }
 }
 
+/// Cached thumbnail (HBITMAP as isize, 0 = the shell has none).
+struct Thumb {
+    bmp: isize,
+    w: i32,
+    h: i32,
+    opaque: bool,
+    tick: u64,
+}
+
+/// Preview pane window: all state lives in App.
+unsafe extern "system" fn pv_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
+    match (msg, gcore::state::<App>(hwnd)) {
+        (WM_PAINT, Some(a)) => {
+            a.paint_preview(hwnd);
+            LRESULT(0)
+        }
+        (WM_ERASEBKGND, _) => LRESULT(1),
+        _ => DefWindowProcW(hwnd, msg, wp, lp),
+    }
+}
+
 struct ExtInfo {
     icon: i32,
     tname: Vec<u16>,
@@ -239,7 +274,29 @@ struct App {
     brush: HBRUSH,
     bar_brush: HBRUSH,
     status_text: String,
-    view_mode: u32,
+    vmode: usize,
+    thumb_px: i32,
+    il_large: usize,
+    il_dummy: HIMAGELIST,
+    memdc: HDC,
+    thumbs: HashMap<u64, Thumb>,
+    pending: HashSet<u64>,
+    thumb_bytes: usize,
+    tick: u64,
+    tgen: u32,
+    thumb_dirty: bool,
+
+    // Preview pane (Alt+P).
+    pane: HWND,
+    pv_on: bool,
+    pv_gen: u32,
+    pv_key: u64,
+    pv_path: String,
+    pv_name: String,
+    pv_info: Vec<String>,
+    pv_text: String,
+    pv_msg: String,
+    pv_img: (isize, i32, i32, bool),
     btn: [HWND; 4],
     font: HFONT,
     ifont: HFONT,
@@ -301,7 +358,27 @@ impl App {
             brush: HBRUSH::default(),
             bar_brush: HBRUSH::default(),
             status_text: String::new(),
-            view_mode: 1,
+            vmode: 0,
+            thumb_px: 0,
+            il_large: 0,
+            il_dummy: HIMAGELIST::default(),
+            memdc: HDC::default(),
+            thumbs: HashMap::new(),
+            pending: HashSet::new(),
+            thumb_bytes: 0,
+            tick: 0,
+            tgen: 0,
+            thumb_dirty: false,
+            pane: HWND::default(),
+            pv_on: false,
+            pv_gen: 0,
+            pv_key: 0,
+            pv_path: String::new(),
+            pv_name: String::new(),
+            pv_info: Vec::new(),
+            pv_text: String::new(),
+            pv_msg: String::new(),
+            pv_img: (0, 0, 0, false),
             btn: [HWND::default(); 4],
             font: HFONT::default(),
             ifont: HFONT::default(),
@@ -403,9 +480,10 @@ impl App {
         let root = w("C:\\");
         let mut fi = SHFILEINFOW::default();
         let big = SHGetFileInfoW(pcw(&root), FILE_ATTRIBUTE_DIRECTORY, Some(&mut fi), std::mem::size_of::<SHFILEINFOW>() as u32, SHGFI_SYSICONINDEX | SHGFI_LARGEICON | SHGFI_USEFILEATTRIBUTES);
-        if big != 0 {
-            sm(self.list, LVM_SETIMAGELIST, 0, big as isize);
-        }
+        self.il_large = big;
+        gcore::register_class("GopherPreview", pv_proc, WNDCLASS_STYLES(0));
+        self.pane = gcore::create_window("GopherPreview", "", WS_CHILD, WINDOW_EX_STYLE(0), rect(0, 0, 10, 10), Some(self.hwnd));
+        gcore::set_state(self.pane, self as *mut App);
 
         let cols: [(&str, i32, bool); 4] = [("Name", 320, false), ("Date modified", 140, false), ("Type", 160, false), ("Size", 100, true)];
         for (i, (name, cx, right)) in cols.into_iter().enumerate() {
@@ -512,9 +590,286 @@ impl App {
         let _ = InvalidateRect(Some(self.header), None, true);
     }
 
-    unsafe fn set_view(&mut self, mode: u32) {
-        self.view_mode = mode;
-        sm(self.list, LVM_SETVIEW, mode as usize, 0);
+    /// Switch view mode (index into MODE_NAMES). Icon modes >= medium draw shell thumbnails.
+    unsafe fn set_view(&mut self, mode: usize) {
+        let mode = mode.min(MODE_PX.len() - 1);
+        let px = if MODE_PX[mode] > 0 { sc(self.hwnd, MODE_PX[mode]) } else { 0 };
+        if px != self.thumb_px {
+            self.thumbs_clear();
+        }
+        self.vmode = mode;
+        self.thumb_px = px;
+        if px > 0 {
+            // An empty image list of the right size makes the ListView reserve the cell; we paint the picture.
+            let old = self.il_dummy;
+            self.il_dummy = ImageList_Create(px, px, ILC_COLOR32, 0, 1);
+            sm(self.list, LVM_SETIMAGELIST, 0, self.il_dummy.0 as isize);
+            if !old.is_invalid() {
+                let _ = ImageList_Destroy(Some(old));
+            }
+            sm(self.list, LVM_SETVIEW, 0, 0);
+            let (cx, cy) = (px + sc(self.hwnd, 24), px + sc(self.hwnd, 36));
+            sm(self.list, LVM_SETICONSPACING, 0, (cx | cy << 16) as isize);
+        } else {
+            sm(self.list, LVM_SETVIEW, [1usize, 3, 2][mode], 0);
+        }
+        let _ = InvalidateRect(Some(self.list), None, true);
+    }
+
+    // ---------- thumbnails ----------
+
+    /// Cache key of an entry: name + mtime + size, so a refresh of the same folder keeps its thumbnails.
+    fn tkey(&self, ei: usize) -> u64 {
+        let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+        let (mt, sz) = self.entries.get(ei).map(|e| (e.mtime, e.size)).unwrap_or((0, 0));
+        for v in self.name_w(ei).iter().map(|&c| c as u64).chain([mt, sz]) {
+            h ^= v;
+            h = h.wrapping_mul(0x0000_0100_0000_01b3);
+        }
+        h
+    }
+
+    /// Drop every cached / queued thumbnail (folder or size changed).
+    unsafe fn thumbs_clear(&mut self) {
+        for (_, t) in self.thumbs.drain() {
+            thumbs::free(t.bmp);
+        }
+        self.pending.clear();
+        self.thumb_bytes = 0;
+        self.tgen = self.tgen.wrapping_add(1);
+        thumbs::TGEN.store(self.tgen, Ordering::Relaxed);
+    }
+
+    /// Draw a bitmap centred in `r`, scaled down to fit if needed.
+    unsafe fn draw_bmp(&mut self, dc: HDC, r: &RECT, img: (isize, i32, i32, bool)) {
+        let (bmp, w_, h_, opaque) = img;
+        let (rw, rh) = (r.right - r.left, r.bottom - r.top);
+        if bmp == 0 || w_ <= 0 || h_ <= 0 || rw <= 0 || rh <= 0 {
+            return;
+        }
+        let (mut dw, mut dh) = (w_, h_);
+        if dw > rw || dh > rh {
+            let k = f64::min(rw as f64 / w_ as f64, rh as f64 / h_ as f64);
+            dw = ((w_ as f64 * k) as i32).max(1);
+            dh = ((h_ as f64 * k) as i32).max(1);
+        }
+        let (x, y) = (r.left + (rw - dw) / 2, r.top + (rh - dh) / 2);
+        if self.memdc.is_invalid() {
+            self.memdc = CreateCompatibleDC(None);
+        }
+        let old = SelectObject(self.memdc, HBITMAP(bmp as *mut c_void).into());
+        if opaque {
+            SetStretchBltMode(dc, HALFTONE);
+            let _ = StretchBlt(dc, x, y, dw, dh, Some(self.memdc), 0, 0, w_, h_, SRCCOPY);
+        } else {
+            let bf = BLENDFUNCTION { BlendOp: 0, BlendFlags: 0, SourceConstantAlpha: 255, AlphaFormat: 1 };
+            let _ = AlphaBlend(dc, x, y, dw, dh, self.memdc, 0, 0, w_, h_, bf);
+        }
+        SelectObject(self.memdc, old);
+    }
+
+    /// Paint the picture of one visible item; requests it from the workers if it is not cached yet.
+    unsafe fn draw_item_thumb(&mut self, dc: HDC, vi: usize) {
+        let Some(&ei) = self.view.get(vi) else { return };
+        let ei = ei as usize;
+        let mut r = RECT { left: 1, ..Default::default() }; // LVIR_ICON
+        if sm(self.list, LVM_GETITEMRECT, vi, &mut r as *mut _ as isize) == 0 {
+            return;
+        }
+        let key = self.tkey(ei);
+        self.tick += 1;
+        let tick = self.tick;
+        let hit = self.thumbs.get_mut(&key).map(|t| {
+            t.tick = tick;
+            (t.bmp, t.w, t.h, t.opaque)
+        });
+        match hit {
+            Some(img) if img.0 != 0 => {
+                self.draw_bmp(dc, &r, img);
+                return;
+            }
+            Some(_) => {}
+            None => {
+                if self.pending.insert(key) {
+                    let path = join(&self.shown, &String::from_utf16_lossy(self.name_w(ei)));
+                    let job = thumbs::Job { gen: self.tgen, key, path, px: self.thumb_px, preview: false };
+                    for d in thumbs::push(self.hwnd, job, 512) {
+                        self.pending.remove(&d);
+                    }
+                }
+            }
+        }
+        // Placeholder: the ordinary 32px icon.
+        if self.il_large != 0 {
+            let icon = self.icon_of(ei);
+            let n = GetSystemMetrics(SM_CXICON);
+            let (x, y) = ((r.left + r.right - n) / 2, (r.top + r.bottom - n) / 2);
+            let _ = ImageList_Draw(HIMAGELIST(self.il_large as _), icon, dc, x, y, ILD_TRANSPARENT);
+        }
+    }
+
+    /// A worker finished an image.
+    unsafe fn on_thumb(&mut self, r: Box<thumbs::Res>) {
+        if r.preview {
+            if r.gen == self.pv_gen {
+                thumbs::free(self.pv_img.0);
+                self.pv_img = (r.bmp, r.w, r.h, r.opaque);
+                let _ = InvalidateRect(Some(self.pane), None, false);
+            } else {
+                thumbs::free(r.bmp);
+            }
+            return;
+        }
+        if r.gen != self.tgen {
+            thumbs::free(r.bmp);
+            return;
+        }
+        self.pending.remove(&r.key);
+        self.tick += 1;
+        let bytes = |t: &Thumb| if t.bmp == 0 { 0 } else { (t.w as usize) * (t.h as usize) * 4 };
+        let t = Thumb { bmp: r.bmp, w: r.w, h: r.h, opaque: r.opaque, tick: self.tick };
+        self.thumb_bytes += bytes(&t);
+        if let Some(old) = self.thumbs.insert(r.key, t) {
+            self.thumb_bytes -= bytes(&old).min(self.thumb_bytes);
+            thumbs::free(old.bmp);
+        }
+        // LRU bound.
+        while self.thumb_bytes > THUMB_BUDGET {
+            let Some(k) = self.thumbs.iter().filter(|(k, t)| **k != r.key && t.bmp != 0).min_by_key(|(_, t)| t.tick).map(|(k, _)| *k) else { break };
+            if let Some(old) = self.thumbs.remove(&k) {
+                self.thumb_bytes -= bytes(&old).min(self.thumb_bytes);
+                thumbs::free(old.bmp);
+            }
+        }
+        if !self.thumb_dirty {
+            self.thumb_dirty = true;
+            SetTimer(Some(self.hwnd), T_THUMB, 40, None);
+        }
+    }
+
+    // ---------- preview pane ----------
+
+    unsafe fn toggle_preview(&mut self) {
+        self.pv_on = !self.pv_on;
+        let _ = ShowWindow(self.pane, if self.pv_on { SW_SHOWNA } else { SW_HIDE });
+        self.layout();
+        self.pv_key = 0;
+        self.pv_path.clear();
+        self.update_preview();
+    }
+
+    fn time_str(t: u64) -> String {
+        let mut b = [0u16; 64];
+        let n = fmt_time(t, &mut b);
+        String::from_utf16_lossy(&b[..n])
+    }
+
+    /// Recompute what the preview pane shows from the current selection.
+    unsafe fn update_preview(&mut self) {
+        if !self.pv_on {
+            return;
+        }
+        let n = sm(self.list, LVM_GETSELECTEDCOUNT, 0, 0);
+        let vi = sm(self.list, LVM_GETNEXTITEM, usize::MAX, LVNI_SELECTED as isize);
+        let ei = if n == 1 && vi >= 0 { self.view.get(vi as usize).map(|&e| e as usize) } else { None };
+        let Some(ei) = ei.filter(|&e| e < self.entries.len()) else {
+            let msg = if n > 1 { format!("{} items selected", commas(n as u64)) } else { "Select a file to preview.".to_string() };
+            if !self.pv_path.is_empty() || msg != self.pv_msg {
+                self.pv_path.clear();
+                self.pv_key = 0;
+                self.pv_msg = msg;
+                self.pv_text.clear();
+                thumbs::free(self.pv_img.0);
+                self.pv_img = (0, 0, 0, false);
+                self.pv_gen = self.pv_gen.wrapping_add(1);
+                thumbs::PGEN.store(self.pv_gen, Ordering::Relaxed);
+                let _ = InvalidateRect(Some(self.pane), None, false);
+            }
+            return;
+        };
+        let name = String::from_utf16_lossy(self.name_w(ei));
+        let path = join(&self.shown, &name);
+        let key = self.tkey(ei);
+        if key == self.pv_key && path == self.pv_path {
+            return;
+        }
+        let (dir, size, mtime) = (self.entries[ei].is_dir(), self.entries[ei].size, self.entries[ei].mtime);
+        let x = self.ext_of(ei) as usize;
+        let tname = self.exts.get(x).map(|i| String::from_utf16_lossy(&i.tname)).unwrap_or_default();
+        self.pv_info.clear();
+        self.pv_info.push(tname);
+        if !dir {
+            self.pv_info.push(format!("Size: {}", fmt_bytes(size)));
+        }
+        self.pv_info.push(format!("Modified: {}", Self::time_str(mtime)));
+        let wp = wpath(&path);
+        let mut fa = WIN32_FILE_ATTRIBUTE_DATA::default();
+        if GetFileAttributesExW(pcw(&wp), GetFileExInfoStandard, &mut fa as *mut _ as *mut c_void).is_ok() {
+            let ct = (fa.ftCreationTime.dwHighDateTime as u64) << 32 | fa.ftCreationTime.dwLowDateTime as u64;
+            self.pv_info.push(format!("Created: {}", Self::time_str(ct)));
+        }
+        self.pv_text.clear();
+        let lowp = name.to_lowercase();
+        if !dir && TEXT_EXTS.iter().any(|e| lowp.ends_with(e)) {
+            use std::io::Read;
+            let mut buf = vec![0u8; 4096];
+            let got = std::fs::File::open(&path).and_then(|mut f| f.read(&mut buf)).unwrap_or(0);
+            buf.truncate(got);
+            if buf.starts_with(&[0xff, 0xfe]) {
+                let u: Vec<u16> = buf[2..].chunks_exact(2).map(|c| u16::from_le_bytes([c[0], c[1]])).collect();
+                self.pv_text = String::from_utf16_lossy(&u);
+            } else if !buf.contains(&0) {
+                let b = buf.strip_prefix(&[0xef, 0xbb, 0xbf]).unwrap_or(&buf);
+                self.pv_text = String::from_utf8_lossy(b).into_owned();
+            }
+        }
+        self.pv_key = key;
+        self.pv_path = path.clone();
+        self.pv_name = name;
+        thumbs::free(self.pv_img.0);
+        self.pv_img = (0, 0, 0, false);
+        self.pv_gen = self.pv_gen.wrapping_add(1);
+        thumbs::PGEN.store(self.pv_gen, Ordering::Relaxed);
+        let px = (gcore::client(self.pane).right - sc(self.hwnd, 24)).clamp(64, 1024);
+        let _ = thumbs::push(self.hwnd, thumbs::Job { gen: self.pv_gen, key, path, px, preview: true }, 512);
+        let _ = InvalidateRect(Some(self.pane), None, false);
+    }
+
+    unsafe fn paint_preview(&mut self, hwnd: HWND) {
+        let pt = gcore::Paint::begin(hwnd);
+        let (dc, rc) = (pt.dc, pt.rc);
+        let p = self.pal();
+        gcore::fill(dc, &rc, p.bg);
+        gcore::fill(dc, &rect(0, 0, 1, rc.bottom), p.line);
+        let old = SelectObject(dc, self.font.into());
+        let pad = sc(self.hwnd, 12);
+        let (l, r) = (pad, rc.right - pad);
+        let mut y = pad;
+        if self.pv_path.is_empty() {
+            gcore::text(dc, &self.pv_msg, &rect(l, rc.bottom / 3, r, rc.bottom), p.dim, DT_CENTER | DT_WORDBREAK);
+        } else {
+            if self.pv_img.0 != 0 {
+                let has_text = !self.pv_text.is_empty();
+                let ah = if has_text { sc(self.hwnd, 72) } else { (r - l).min(rc.bottom / 2) };
+                let img = self.pv_img;
+                self.draw_bmp(dc, &rect(l, y, r, y + ah), img);
+                y += ah + pad;
+            }
+            let lh = sc(self.hwnd, 18);
+            gcore::text(dc, &self.pv_name, &rect(l, y, r, y + 2 * lh), p.text, DT_CENTER | DT_WORDBREAK | DT_END_ELLIPSIS | DT_EDITCONTROL);
+            y += 2 * lh + pad / 2;
+            for line in &self.pv_info {
+                gcore::text(dc, line, &rect(l, y, r, y + lh), p.dim, DT_LEFT | DT_SINGLELINE | DT_END_ELLIPSIS);
+                y += lh;
+            }
+            if !self.pv_text.is_empty() && y + pad < rc.bottom {
+                y += pad / 2;
+                gcore::fill(dc, &rect(l, y, r, y + 1), p.line);
+                y += pad / 2;
+                gcore::text(dc, &self.pv_text, &rect(l, y, r, rc.bottom - pad), p.text, DT_LEFT | DT_WORDBREAK | DT_EXPANDTABS | DT_EDITCONTROL);
+            }
+        }
+        SelectObject(dc, old);
     }
 
     unsafe fn make_fonts(&mut self) {
@@ -560,7 +915,11 @@ impl App {
             let _ = MoveWindow(self.cancel, cx, y, bwid, bh, true);
         }
         let _ = MoveWindow(self.side, 0, tb, sw, h, true);
-        let _ = MoveWindow(self.list, sw + 1, tb, (rc.right - sw - 1).max(0), h, true);
+        let pw = if self.pv_on { s(280).min(rc.right / 3) } else { 0 };
+        let _ = MoveWindow(self.list, sw + 1, tb, (rc.right - sw - 1 - pw).max(0), h, true);
+        if self.pv_on {
+            let _ = MoveWindow(self.pane, rc.right - pw, tb, pw, h, true);
+        }
         let cw = gcore::client(self.side).right;
         sm(self.side, LVM_SETCOLUMNWIDTH, 0, cw as isize);
     }
@@ -890,6 +1249,7 @@ impl App {
             self.status_text = text;
             let _ = InvalidateRect(Some(self.hwnd), Some(&self.status_rect()), true);
         }
+        self.update_preview();
         if self.pick {
             let files = self.sel_files(64);
             if !files.is_empty() {
@@ -1035,6 +1395,9 @@ impl App {
                     focus = Some(self.name_w(ei as usize).to_vec());
                 }
             }
+        }
+        if !same {
+            self.thumbs_clear();
         }
         self.entries = l.entries;
         self.names = l.names;
@@ -1381,10 +1744,12 @@ impl App {
             sm_
         };
         let v = sub("View");
-        for (i, name) in ["Large icons", "Small icons", "List", "Details"].into_iter().enumerate() {
-            add(v, M_VIEW + i, name, chk(VIEWS[i] == self.view_mode));
+        let names = ["Extra large icons", "Large icons", "Medium icons", "Small icons", "List", "Details"];
+        for (i, name) in names.into_iter().enumerate() {
+            add(v, M_VIEW + i, &format!("{name}\tCtrl+Shift+{}", i + 1), chk(self.vmode == 5 - i));
         }
         sep(v);
+        add(v, M_PREVIEW, "Preview pane\tAlt+P", chk(self.pv_on));
         add(v, M_HIDDEN, "Show hidden items\tCtrl+H", chk(self.show_hidden));
         let so = sub("Sort by");
         for (i, name) in ["Name", "Date modified", "Type", "Size"].into_iter().enumerate() {
@@ -1415,7 +1780,8 @@ impl App {
             M_SELALL => self.select_all(),
             M_HIDDEN => self.toggle_hidden(),
             M_TERMINAL => self.terminal(),
-            c if (M_VIEW..M_VIEW + 4).contains(&c) => self.set_view(VIEWS[c - M_VIEW]),
+            c if (M_VIEW..M_VIEW + 6).contains(&c) => self.set_view(5 - (c - M_VIEW)),
+            M_PREVIEW => self.toggle_preview(),
             c if (M_SORT..M_SORT + 4).contains(&c) => self.set_sort((c - M_SORT) as i32, self.sort_desc),
             c if c == M_SORT + 4 || c == M_SORT + 5 => self.set_sort(self.sort_col, c == M_SORT + 5),
             M_PROPS => shell::properties(self.hwnd, &self.path),
@@ -1515,7 +1881,8 @@ impl App {
             }
         }
         if it.mask.0 & LVIF_IMAGE.0 != 0 {
-            it.iImage = self.icon_of(ei);
+            // In thumbnail modes the picture is painted by draw_item_thumb; the image list is empty.
+            it.iImage = if self.thumb_px > 0 { -1 } else { self.icon_of(ei) };
         }
         if it.mask.0 & LVIF_STATE.0 != 0 && attr & A_HIDDEN != 0 {
             it.state = LIST_VIEW_ITEM_STATE_FLAGS(it.state.0 | 4);
@@ -1547,6 +1914,21 @@ impl App {
             return LRESULT(0);
         }
         match hdr.code {
+            NM_CUSTOMDRAW => {
+                if self.thumb_px == 0 {
+                    return LRESULT(0);
+                }
+                let cd = &*(lp.0 as *const NMCUSTOMDRAW);
+                return match cd.dwDrawStage.0 {
+                    1 => LRESULT(0x20),       // CDDS_PREPAINT -> CDRF_NOTIFYITEMDRAW
+                    0x10001 => LRESULT(0x10), // CDDS_ITEMPREPAINT -> CDRF_NOTIFYPOSTPAINT
+                    0x10002 => {
+                        self.draw_item_thumb(cd.hdc, cd.dwItemSpec);
+                        LRESULT(0)
+                    }
+                    _ => LRESULT(0),
+                };
+            }
             LVN_GETDISPINFOW => self.on_dispinfo(&mut *(lp.0 as *mut NMLVDISPINFOW)),
             LVN_ODFINDITEMW => {
                 let f = &*(lp.0 as *const NMLVFINDITEMW);
@@ -1644,6 +2026,15 @@ impl App {
 
     /// Keyboard shortcuts, handled before TranslateMessage. Returns true if the key was consumed.
     unsafe fn pretranslate(&mut self, m: &MSG) -> bool {
+        if m.message == WM_MOUSEWHEEL && m.hwnd == self.list && GetKeyState(VK_CONTROL.0 as i32) < 0 {
+            // Ctrl+wheel zooms through the view modes.
+            let up = hi(m.wParam.0 as isize) > 0;
+            let next = if up { (self.vmode + 1).min(5) } else { self.vmode.saturating_sub(1) };
+            if next != self.vmode {
+                self.set_view(next);
+            }
+            return true;
+        }
         if (m.message != WM_KEYDOWN && m.message != WM_SYSKEYDOWN) || self.editing {
             return false;
         }
@@ -1662,6 +2053,7 @@ impl App {
                 VK_RIGHT => self.forward(),
                 VK_UP => self.up(),
                 VK_D => self.focus_edit(self.addr),
+                VK_P => self.toggle_preview(),
                 VK_RETURN if in_list => self.properties(),
                 _ => return false,
             }
@@ -1672,6 +2064,13 @@ impl App {
                 VK_L => self.focus_edit(self.addr),
                 VK_F => self.focus_edit(self.filter),
                 VK_N if shift => self.new_folder(),
+                k if shift && (0x31..=0x38).contains(&k.0) => {
+                    // Ctrl+Shift+1..6 like Explorer (7 Tiles / 8 Content do not exist here).
+                    let i = (k.0 - 0x31) as usize;
+                    if i < 6 {
+                        self.set_view(5 - i);
+                    }
+                }
                 VK_H => self.toggle_hidden(),
                 VK_R => self.refresh(),
                 VK_C if in_list => self.copy(false),
@@ -1831,6 +2230,12 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
             }
             LRESULT(0)
         }
+        thumbs::WM_THUMB => {
+            if lp.0 != 0 {
+                a.on_thumb(Box::from_raw(lp.0 as *mut thumbs::Res));
+            }
+            LRESULT(0)
+        }
         WM_STATUS => {
             a.update_status();
             LRESULT(0)
@@ -1847,6 +2252,11 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                     if !a.editing && a.refresh_pending {
                         a.reload();
                     }
+                }
+                T_THUMB => {
+                    let _ = KillTimer(Some(hwnd), T_THUMB);
+                    a.thumb_dirty = false;
+                    let _ = InvalidateRect(Some(a.list), None, false);
                 }
                 T_DRIVES => {
                     let _ = KillTimer(Some(hwnd), T_DRIVES);
@@ -1896,6 +2306,8 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
             stop_watch(a.watch);
             a.watch = 0;
             GEN.fetch_add(1, Ordering::Relaxed);
+            thumbs::TGEN.fetch_add(1, Ordering::Relaxed);
+            thumbs::PGEN.fetch_add(1, Ordering::Relaxed);
             PostQuitMessage(0);
             LRESULT(0)
         }
@@ -1940,6 +2352,12 @@ fn main() {
         }
         gcore::set_state(hwnd, app);
         a.init();
+        if let Some(v) = opts.view {
+            a.set_view(v);
+        }
+        if opts.preview {
+            a.toggle_preview();
+        }
 
         let profile = gcore::special_folder(CSIDL_PROFILE);
         let start = if opts.dir.trim().is_empty() { profile.clone() } else { opts.dir.clone() };

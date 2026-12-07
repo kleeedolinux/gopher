@@ -32,19 +32,212 @@ pub unsafe fn popup(owner: HWND, items: &[(u32, &str)], x: i32, y: i32, flags: T
 }
 
 /// Bring a window to the foreground even when we are not the last-input process.
-pub unsafe fn force_foreground(hwnd: HWND) {
+/// Never waits on a hung foreground window. Returns true if `hwnd` really is foreground now.
+pub unsafe fn force_foreground(hwnd: HWND) -> bool {
     if SetForegroundWindow(hwnd).as_bool() && GetForegroundWindow() == hwnd {
-        return;
+        return true;
     }
     let fg = GetForegroundWindow();
     let me = GetCurrentThreadId();
     let other = GetWindowThreadProcessId(fg, None);
-    if other != 0 && other != me {
-        let _ = AttachThreadInput(me, other, true);
+    // Attaching to a hung thread would make the focus change below wait on it: skip it then.
+    if other != 0 && other != me && !IsHungAppWindow(fg).as_bool() && AttachThreadInput(me, other, true).as_bool() {
         let _ = BringWindowToTop(hwnd);
         let _ = SetForegroundWindow(hwnd);
         let _ = AttachThreadInput(me, other, false);
     }
+    GetForegroundWindow() == hwnd
+}
+
+/// Full path of the executable that owns a window (lowercase); "pid:N" if inaccessible.
+pub unsafe fn exe_of(h: HWND) -> String {
+    use gcore::windows::Win32::System::Threading::{OpenProcess, QueryFullProcessImageNameW, PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION};
+    let mut pid = 0u32;
+    GetWindowThreadProcessId(h, Some(&mut pid));
+    let Ok(p) = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid) else { return format!("pid:{pid}") };
+    let mut buf = [0u16; 520];
+    let mut n = buf.len() as u32;
+    let ok = QueryFullProcessImageNameW(p, PROCESS_NAME_WIN32, gcore::windows::core::PWSTR(buf.as_mut_ptr()), &mut n).is_ok();
+    let _ = CloseHandle(p);
+    match buf.get(..n as usize) {
+        Some(b) if ok => String::from_utf16_lossy(b).to_lowercase(),
+        _ => format!("pid:{pid}"),
+    }
+}
+
+// ---------- icons ----------
+
+/// Shell icon (32px) for a file; a generic application icon when the shell has none, never
+/// an empty handle. Caller must DestroyIcon.
+pub unsafe fn icon_or_default(path: &str) -> HICON {
+    use gcore::windows::Win32::Storage::FileSystem::FILE_ATTRIBUTE_NORMAL;
+    use gcore::windows::Win32::UI::Shell::{SHGetFileInfoW, SHFILEINFOW, SHGFI_ICON, SHGFI_LARGEICON, SHGFI_USEFILEATTRIBUTES};
+    let i = gcore::icon_for(path, false);
+    if !i.is_invalid() {
+        return i;
+    }
+    let p = w(".exe");
+    let mut fi = SHFILEINFOW::default();
+    SHGetFileInfoW(pcw(&p), FILE_ATTRIBUTE_NORMAL, Some(&mut fi), std::mem::size_of::<SHFILEINFOW>() as u32, SHGFI_ICON | SHGFI_LARGEICON | SHGFI_USEFILEATTRIBUTES);
+    if !fi.hIcon.is_invalid() {
+        return fi.hIcon;
+    }
+    LoadIconW(None, IDI_APPLICATION).ok().and_then(|i| CopyIcon(i).ok()).unwrap_or_default()
+}
+
+/// AppUserModelID of a window (how a UWP frame names the app it hosts).
+pub unsafe fn aumid_of(h: HWND) -> Option<String> {
+    use gcore::windows::core::GUID;
+    use gcore::windows::Win32::UI::Shell::PropertiesSystem::{IPropertyStore, SHGetPropertyStoreForWindow};
+    let store: IPropertyStore = SHGetPropertyStoreForWindow(h).ok()?;
+    // PKEY_AppUserModel_ID
+    let key = PROPERTYKEY { fmtid: GUID::from_u128(0x9F4C2855_9F79_4B39_A8D0_E1D42DE1D5F3), pid: 5 };
+    let s = store.GetValue(&key).ok()?.to_string();
+    (!s.is_empty()).then_some(s)
+}
+
+/// Target, icon file and icon index of a shortcut (.lnk). Empty strings where it has none.
+pub unsafe fn lnk_info(path: &str) -> Option<(String, String, i32)> {
+    use gcore::windows::core::Interface;
+    use gcore::windows::Win32::System::Com::{CoCreateInstance, IPersistFile, CLSCTX_INPROC_SERVER, STGM_READ};
+    use gcore::windows::Win32::UI::Shell::{IShellLinkW, ShellLink};
+    let link: IShellLinkW = CoCreateInstance(&ShellLink, None, CLSCTX_INPROC_SERVER).ok()?;
+    let file: IPersistFile = link.cast().ok()?;
+    let p = w(path);
+    file.Load(pcw(&p), STGM_READ).ok()?;
+    let (mut target, mut icon, mut index) = ([0u16; 520], [0u16; 520], 0i32);
+    let _ = link.GetPath(&mut target, std::ptr::null_mut(), 0);
+    let _ = link.GetIconLocation(&mut icon, &mut index);
+    Some((gcore::from_w(&target), expand_env(&gcore::from_w(&icon)), index))
+}
+
+/// Expand %VARIABLES% in a string.
+pub fn expand_env(s: &str) -> String {
+    if !s.contains('%') {
+        return s.to_string();
+    }
+    let src = w(s);
+    let mut out = vec![0u16; 4096];
+    let n = unsafe { gcore::windows::Win32::System::Environment::ExpandEnvironmentStringsW(pcw(&src), Some(&mut out)) } as usize;
+    if n == 0 || n > out.len() {
+        s.to_string()
+    } else {
+        gcore::from_w(&out)
+    }
+}
+
+#[derive(Clone, Copy)]
+pub enum Vol {
+    Up,
+    Down,
+    Mute,
+}
+
+/// Change the master volume of the default playback device (Core Audio). UI thread only.
+pub unsafe fn volume(action: Vol) {
+    use gcore::windows::Win32::Media::Audio::Endpoints::IAudioEndpointVolume;
+    use gcore::windows::Win32::Media::Audio::{eMultimedia, eRender, IMMDeviceEnumerator, MMDeviceEnumerator};
+    use gcore::windows::Win32::System::Com::{CoCreateInstance, CoInitializeEx, CLSCTX_ALL, COINIT_APARTMENTTHREADED};
+    use std::sync::atomic::{AtomicBool, Ordering};
+    static COM: AtomicBool = AtomicBool::new(false);
+    if !COM.swap(true, Ordering::Relaxed) {
+        let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED); // no-op if main already did
+    }
+    // Nothing is cached: the default device can change, and an idle shell holds no COM objects.
+    let Ok(en) = CoCreateInstance::<_, IMMDeviceEnumerator>(&MMDeviceEnumerator, None, CLSCTX_ALL) else { return };
+    let Ok(dev) = en.GetDefaultAudioEndpoint(eRender, eMultimedia) else { return };
+    let Ok(vol) = dev.Activate::<IAudioEndpointVolume>(CLSCTX_ALL, None) else { return };
+    let ctx = std::ptr::null();
+    match action {
+        Vol::Up => {
+            let _ = vol.VolumeStepUp(ctx);
+            let _ = vol.SetMute(false, ctx);
+        }
+        Vol::Down => {
+            let _ = vol.VolumeStepDown(ctx);
+        }
+        Vol::Mute => {
+            let muted = vol.GetMute().map(|b| b.as_bool()).unwrap_or(false);
+            let _ = vol.SetMute(!muted, ctx);
+        }
+    }
+}
+
+/// Suspend to RAM, never hibernate. Runs off the UI thread: SetSuspendState only returns
+/// after the machine wakes up again.
+unsafe fn sleep_now() {
+    use gcore::windows::Win32::Security::{AdjustTokenPrivileges, LookupPrivilegeValueW, LUID_AND_ATTRIBUTES, SE_PRIVILEGE_ENABLED, SE_SHUTDOWN_NAME, TOKEN_ADJUST_PRIVILEGES, TOKEN_PRIVILEGES, TOKEN_QUERY};
+    use gcore::windows::Win32::System::Power::SetSuspendState;
+    use gcore::windows::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken};
+    let _ = std::thread::Builder::new().stack_size(64 * 1024).spawn(|| unsafe {
+        let mut tok = HANDLE::default();
+        if OpenProcessToken(GetCurrentProcess(), TOKEN_ADJUST_PRIVILEGES | TOKEN_QUERY, &mut tok).is_ok() {
+            let mut tp = TOKEN_PRIVILEGES { PrivilegeCount: 1, Privileges: [LUID_AND_ATTRIBUTES { Attributes: SE_PRIVILEGE_ENABLED, ..Default::default() }] };
+            if LookupPrivilegeValueW(PCWSTR::null(), SE_SHUTDOWN_NAME, &mut tp.Privileges[0].Luid).is_ok() {
+                let _ = AdjustTokenPrivileges(tok, false, Some(&tp), 0, None, None);
+            }
+            let _ = CloseHandle(tok);
+        }
+        let _ = SetSuspendState(false, false, false);
+    });
+}
+
+/// Task Manager: ours when it is installed next to us, else the stock one.
+pub fn task_manager() {
+    if !run_sibling("gtask.exe", "") {
+        gcore::open("taskmgr.exe");
+    }
+}
+
+pub fn notepad() {
+    if !run_sibling("gnote.exe", "") {
+        gcore::open("notepad.exe");
+    }
+}
+
+pub fn photos() {
+    if !run_sibling("gview.exe", "") {
+        gcore::open("ms-photos:");
+    }
+}
+
+pub fn media_player() {
+    if !run_sibling("gplay.exe", "") {
+        gcore::open("wmplayer.exe");
+    }
+}
+
+static TRIM: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// A flyout / menu was closed: its icons and helper DLL pages are no longer needed. Ask for
+/// the working set to be trimmed at the next minute tick (not now: reopening must stay fast).
+pub fn want_trim() {
+    TRIM.store(true, std::sync::atomic::Ordering::Relaxed);
+}
+
+pub unsafe fn trim_if_wanted() {
+    use gcore::windows::Win32::System::Threading::{GetCurrentProcess, SetProcessWorkingSetSize};
+    if TRIM.swap(false, std::sync::atomic::Ordering::Relaxed) {
+        let _ = SetProcessWorkingSetSize(GetCurrentProcess(), usize::MAX, usize::MAX);
+    }
+}
+
+/// A tooltip control covering all of `owner`; the owner answers TTN_GETDISPINFOW with the
+/// text for whatever is under the mouse.
+pub unsafe fn make_tooltip(owner: HWND) -> HWND {
+    use gcore::windows::Win32::UI::Controls::{TOOLTIPS_CLASSW, TTF_SUBCLASS, TTM_ADDTOOLW, TTS_ALWAYSTIP, TTS_NOPREFIX, TTTOOLINFOW};
+    let tip = CreateWindowExW(WS_EX_TOPMOST, TOOLTIPS_CLASSW, PCWSTR::null(), WS_POPUP | WINDOW_STYLE(TTS_ALWAYSTIP | TTS_NOPREFIX), 0, 0, 0, 0, Some(owner), None, Some(gcore::hinst()), None).unwrap_or_default();
+    let mut ti = TTTOOLINFOW {
+        cbSize: std::mem::size_of::<TTTOOLINFOW>() as u32,
+        uFlags: TTF_SUBCLASS,
+        hwnd: owner,
+        uId: 1,
+        rect: gcore::rect(0, 0, 10000, 10000),
+        lpszText: gcore::windows::core::PWSTR(-1isize as *mut u16), // LPSTR_TEXTCALLBACK
+        ..Default::default()
+    };
+    SendMessageW(tip, TTM_ADDTOOLW, Some(WPARAM(0)), Some(LPARAM(&mut ti as *mut _ as isize)));
+    tip
 }
 
 /// The stock Windows "Run" dialog (shell32 ordinal 61) - works without explorer.
@@ -77,13 +270,13 @@ pub unsafe fn user32_hwnd_call(name: &[u8], hwnd: HWND) -> bool {
 pub fn class_of(hwnd: HWND) -> String {
     let mut b = [0u16; 64];
     let n = unsafe { GetClassNameW(hwnd, &mut b) } as usize;
-    String::from_utf16_lossy(&b[..n.min(64)])
+    String::from_utf16_lossy(b.get(..n).unwrap_or(&b))
 }
 
 pub fn title_of(hwnd: HWND) -> String {
     let mut b = [0u16; 256];
     let n = unsafe { GetWindowTextW(hwnd, &mut b) } as usize;
-    String::from_utf16_lossy(&b[..n.min(256)])
+    String::from_utf16_lossy(b.get(..n).unwrap_or(&b))
 }
 
 /// Launch helpers for the bundled apps.
@@ -160,13 +353,13 @@ pub unsafe fn winx_menu(owner: HWND, x: i32, y: i32) {
                 gcore::shell_exec("runas", "powershell.exe", "", "");
             }
         }
-        11 => run("taskmgr.exe", ""),
+        11 => task_manager(),
         12 => run("ms-settings:", ""),
         13 => open_files(&std::env::var("USERPROFILE").unwrap_or_else(|_| "C:\\".into())),
         14 => run_dialog(),
         15..=19 => power_action(id - 14),
         20 => crate::taskbar::toggle_desktop(),
-        21 => crate::exit_shell(),
+        21 => crate::exit_shell(true),
         _ => {}
     }
 }
@@ -182,7 +375,7 @@ pub unsafe fn power_action(which: u32) {
             let _ = ExitWindowsEx(EWX_LOGOFF, SHUTDOWN_REASON(0));
         }
         3 => {
-            gcore::shell_exec("open", "rundll32.exe", "powrprof.dll,SetSuspendState 0,1,0", "");
+            sleep_now();
         }
         4 => {
             gcore::shell_exec("open", "shutdown.exe", "/r /t 0", "");

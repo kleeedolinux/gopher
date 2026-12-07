@@ -6,64 +6,159 @@
 //! * test mode   - explorer is running: only show our taskbar + start menu on top of it.
 #![windows_subsystem = "windows"]
 
+mod anim;
 mod desktop;
+mod icons;
+mod overflow;
 mod startmenu;
 mod taskbar;
+mod thumbs;
 mod tray;
 mod ui;
 
 use gcore::windows::core::PCWSTR;
 use gcore::windows::Win32::Foundation::*;
+use gcore::windows::Win32::System::Com::{CoInitializeEx, COINIT_APARTMENTTHREADED};
 use gcore::windows::Win32::System::DataExchange::{GlobalAddAtomW, GlobalFindAtomW};
 use gcore::windows::Win32::System::Registry::*;
 use gcore::windows::Win32::System::Threading::*;
 use gcore::windows::Win32::UI::Controls::{InitCommonControlsEx, ICC_WIN95_CLASSES, INITCOMMONCONTROLSEX};
-use gcore::windows::Win32::UI::Input::KeyboardAndMouse::{VK_LWIN, VK_RWIN};
+use gcore::windows::Win32::UI::Input::KeyboardAndMouse::{GetAsyncKeyState, VK_CONTROL, VK_ESCAPE, VK_LWIN, VK_RWIN, VK_SHIFT};
 use gcore::windows::Win32::UI::WindowsAndMessaging::*;
 use gcore::{pcw, w};
+use std::sync::atomic::{AtomicBool, AtomicIsize, AtomicU32, Ordering};
 
 const WINLOGON: &str = "Software\\Microsoft\\Windows NT\\CurrentVersion\\Winlogon";
-static mut SHELL_MODE: bool = false;
-static mut TASKBAR: HWND = HWND(std::ptr::null_mut());
-static mut WIN_DOWN: bool = false;
-static mut WIN_USED: bool = false;
+static SHELL_MODE: AtomicBool = AtomicBool::new(false);
+/// The taskbar window, readable from the keyboard hook thread.
+static TASKBAR: AtomicIsize = AtomicIsize::new(0);
+/// True while the thumbnail flyout is open (the hook thread then reports Esc).
+pub static FLYOUT_OPEN: AtomicBool = AtomicBool::new(false);
 
-/// Low-level keyboard hook: a lone tap of the Win key toggles the Start menu.
+// ---------- keyboard hook (its own thread) ----------
+
+static WIN_DOWN: AtomicBool = AtomicBool::new(false);
+static WIN_USED: AtomicBool = AtomicBool::new(false);
+/// Tick of the last Win key-down event.
+static WIN_TIME: AtomicU32 = AtomicU32::new(0);
+/// A Ctrl+Shift+Esc press is being swallowed (until Esc is released).
+static ESC_EATEN: AtomicBool = AtomicBool::new(false);
+static HOOK_THREAD: AtomicU32 = AtomicU32::new(0);
+
+fn post_bar(msg: u32) {
+    let bar = HWND(TASKBAR.load(Ordering::Relaxed) as *mut _);
+    unsafe {
+        let _ = PostMessageW(Some(bar), msg, WPARAM(0), LPARAM(0));
+    }
+}
+
+/// Forget a half-seen Win key press (the session was locked or unlocked meanwhile).
+pub fn reset_win_key() {
+    WIN_DOWN.store(false, Ordering::Relaxed);
+    WIN_USED.store(false, Ordering::Relaxed);
+}
+
+/// Low-level keyboard hook. Runs on a thread that does nothing else, so it always answers at
+/// once (a slow hook makes typing lag and is silently removed by Windows). It only posts
+/// messages to the taskbar:
+/// * a lone tap of the Win key          -> toggle the Start menu
+/// * Ctrl+Shift+Esc (if gtask.exe is installed) -> our task manager, key swallowed
+/// * Esc while the thumbnail flyout is open     -> close it (key not swallowed)
 unsafe extern "system" fn kb_hook(code: i32, wp: WPARAM, lp: LPARAM) -> LRESULT {
     if code >= 0 {
-        let k = &*(lp.0 as *const KBDLLHOOKSTRUCT);
-        let down = wp.0 as u32 == WM_KEYDOWN || wp.0 as u32 == WM_SYSKEYDOWN;
-        if k.vkCode == VK_LWIN.0 as u32 || k.vkCode == VK_RWIN.0 as u32 {
-            if down {
-                if !WIN_DOWN {
-                    WIN_DOWN = true;
-                    WIN_USED = false;
+        if let Some(k) = (lp.0 as *const KBDLLHOOKSTRUCT).as_ref() {
+            let down = wp.0 as u32 == WM_KEYDOWN || wp.0 as u32 == WM_SYSKEYDOWN;
+            if k.vkCode == VK_LWIN.0 as u32 || k.vkCode == VK_RWIN.0 as u32 {
+                if down {
+                    // Inside the hook GetAsyncKeyState still reports the state from before
+                    // this event. An auto-repeat therefore sees the key already held, shortly
+                    // after the previous down. Anything else is a fresh press and restarts
+                    // the tracking - also when the key-up was never seen (Win+L delivers it
+                    // to the secure desktop).
+                    let held = GetAsyncKeyState(k.vkCode as i32) < 0;
+                    let last = WIN_TIME.swap(k.time, Ordering::Relaxed);
+                    let repeat = WIN_DOWN.load(Ordering::Relaxed) && held && k.time.wrapping_sub(last) < 1500;
+                    if !repeat {
+                        WIN_DOWN.store(true, Ordering::Relaxed);
+                        WIN_USED.store(false, Ordering::Relaxed);
+                    }
+                } else if WIN_DOWN.swap(false, Ordering::Relaxed) && !WIN_USED.load(Ordering::Relaxed) {
+                    post_bar(taskbar::WM_STARTKEY);
                 }
             } else {
-                WIN_DOWN = false;
-                if !WIN_USED {
-                    let _ = PostMessageW(Some(TASKBAR), taskbar::WM_STARTKEY, WPARAM(0), LPARAM(0));
+                if down && WIN_DOWN.load(Ordering::Relaxed) {
+                    WIN_USED.store(true, Ordering::Relaxed);
+                }
+                if k.vkCode == VK_ESCAPE.0 as u32 {
+                    if ESC_EATEN.load(Ordering::Relaxed) {
+                        // Rest of a swallowed Ctrl+Shift+Esc: repeats and the key-up.
+                        if !down {
+                            ESC_EATEN.store(false, Ordering::Relaxed);
+                        }
+                        return LRESULT(1);
+                    }
+                    if down {
+                        let ctrl_shift = GetAsyncKeyState(VK_CONTROL.0 as i32) < 0 && GetAsyncKeyState(VK_SHIFT.0 as i32) < 0;
+                        if ctrl_shift && std::path::Path::new(&gcore::sibling("gtask.exe")).exists() {
+                            ESC_EATEN.store(true, Ordering::Relaxed);
+                            post_bar(taskbar::WM_TASKMGR);
+                            return LRESULT(1); // Windows must not start taskmgr.exe as well
+                        }
+                        if FLYOUT_OPEN.load(Ordering::Relaxed) {
+                            post_bar(taskbar::WM_ESCKEY);
+                        }
+                    }
                 }
             }
-        } else if down && WIN_DOWN {
-            WIN_USED = true;
         }
     }
     CallNextHookEx(None, code, wp, lp)
 }
 
-/// Leave the shell. As the logon shell, hand the session back to explorer first.
-pub unsafe fn exit_shell() {
-    let shell = SHELL_MODE;
-    let text = if shell { "Exit Gopher shell and start Windows Explorer?" } else { "Exit Gopher shell?" };
-    if gcore::msg_box(None, text, "Gopher shell", MB_YESNO | MB_ICONQUESTION | MB_TOPMOST) != IDYES {
-        return;
-    }
+/// Install the keyboard hook on a dedicated thread with its own message loop.
+fn start_hook_thread() {
+    let _ = std::thread::Builder::new().name("kbhook".into()).stack_size(64 * 1024).spawn(|| unsafe {
+        HOOK_THREAD.store(GetCurrentThreadId(), Ordering::Relaxed);
+        let _ = SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_HIGHEST);
+        let Ok(hook) = SetWindowsHookExW(WH_KEYBOARD_LL, Some(kb_hook), Some(gcore::hinst()), 0) else { return };
+        let mut m = MSG::default();
+        while GetMessageW(&mut m, None, 0, 0).0 > 0 {}
+        let _ = UnhookWindowsHookEx(hook);
+    });
+}
+
+// ---------- leaving ----------
+
+/// Leave the shell without asking: put the system back the way explorer expects it and,
+/// as the logon shell, hand the session over to explorer.
+pub unsafe fn quit() {
+    let shell = SHELL_MODE.load(Ordering::Relaxed);
+    startmenu::hide();
+    thumbs::hide();
+    overflow::hide();
+    tray::drop_remote();
     if shell {
         taskbar::set_work_area(gcore::rect(0, 0, GetSystemMetrics(SM_CXSCREEN), GetSystemMetrics(SM_CYSCREEN)));
-        gcore::open("explorer.exe");
+        // The shell window must be gone (GetShellWindow() == NULL) before explorer starts,
+        // or explorer opens a folder window instead of becoming the shell.
+        desktop::destroy();
     }
-    let _ = DestroyWindow(TASKBAR);
+    // Destroys Shell_TrayWnd too (hotkeys and shell hook go with it) and ends the message loop.
+    let _ = DestroyWindow(HWND(TASKBAR.load(Ordering::Relaxed) as *mut _));
+    if shell {
+        let root = std::env::var("SystemRoot").unwrap_or_else(|_| "C:\\Windows".into());
+        spawn(&format!("\"{root}\\explorer.exe\""));
+    }
+}
+
+/// Leave the shell, asking first when the user triggered it from the UI.
+pub unsafe fn exit_shell(confirm: bool) {
+    let shell = SHELL_MODE.load(Ordering::Relaxed);
+    let text = if shell { "Exit Gopher shell and start Windows Explorer?" } else { "Exit Gopher shell?" };
+    if confirm && gcore::msg_box(None, text, "Gopher shell", MB_YESNO | MB_ICONQUESTION | MB_TOPMOST) != IDYES {
+        return;
+    }
+    quit();
 }
 
 // ---------- install / uninstall ----------
@@ -86,7 +181,9 @@ unsafe fn cli(arg: &str) -> bool {
     match arg {
         "--install" => {
             let exe = std::env::current_exe().map(|p| p.to_string_lossy().into_owned()).unwrap_or_default();
-            let ok = !exe.is_empty() && set_shell_value(Some(&exe));
+            // Winlogon runs the value as a command line: a path with spaces must be quoted.
+            let value = if exe.contains(' ') { format!("\"{exe}\"") } else { exe.clone() };
+            let ok = !exe.is_empty() && set_shell_value(Some(&value));
             let msg = if ok {
                 format!("Gopher is now the shell for this user:\n{exe}\n\nSign out and back in to use it.\nTo go back: run  gshell.exe --uninstall  (or Ctrl+Shift+Esc > File > Run new task > explorer.exe).")
             } else {
@@ -99,16 +196,27 @@ unsafe fn cli(arg: &str) -> bool {
             gcore::msg_box(None, if ok { "Explorer is the shell again (takes effect at next sign-in)." } else { "Could not remove the Winlogon Shell value." }, "Gopher shell", MB_OK);
         }
         "--exit" => {
-            let t = w(taskbar::TITLE);
+            // Ask the running shell to leave through its real exit path (work area restored,
+            // explorer started in shell mode) instead of tearing its window down from outside.
+            let (t, m) = (w(taskbar::TITLE), w(taskbar::EXIT_MSG));
+            let msg = RegisterWindowMessageW(pcw(&m));
             for class in ["Shell_TrayWnd", "GopherTaskbar"] {
                 let c = w(class);
                 if let Ok(h) = FindWindowW(pcw(&c), pcw(&t)) {
-                    let _ = PostMessageW(Some(h), WM_DESTROY, WPARAM(0), LPARAM(0));
-                    let _ = PostMessageW(Some(h), WM_QUIT, WPARAM(0), LPARAM(0));
+                    if !h.is_invalid() && msg != 0 {
+                        let _ = PostMessageW(Some(h), msg, WPARAM(0), LPARAM(0));
+                    }
                 }
             }
         }
+        "--tray-dump" => {
+            // Diagnostics: list explorer's tray icons and what the mirror keeps of them.
+            if let Some(file) = std::env::args().nth(2) {
+                tray::dump_explorer(&file);
+            }
+        }
         "--test-desktop" => {
+            let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
             desktop::create(true);
             gcore::run_loop();
         }
@@ -140,73 +248,119 @@ unsafe fn spawn(cmd: &str) {
     }
 }
 
-unsafe fn run_key(root: HKEY, path: &str, view: REG_SAM_FLAGS) {
-    let p = w(path);
-    let mut key = HKEY::default();
-    if RegOpenKeyExW(root, pcw(&p), Some(0), KEY_READ | view, &mut key).is_err() {
-        return;
+const CURVER: &str = "Software\\Microsoft\\Windows\\CurrentVersion";
+
+/// Did the user disable this startup entry (Task Manager > Startup / Settings > Startup)?
+/// `Explorer\StartupApproved\<kind>` holds a binary value per entry; an odd first byte
+/// (03, 07...) means disabled. Machine-wide entries can be recorded under either hive.
+unsafe fn startup_disabled(kind: &str, name: &str) -> bool {
+    let path = w(&format!("{CURVER}\\Explorer\\StartupApproved\\{kind}"));
+    let n = w(name);
+    for root in [HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE] {
+        let mut buf = [0u8; 64];
+        let mut len = buf.len() as u32;
+        if RegGetValueW(root, pcw(&path), pcw(&n), RRF_RT_REG_BINARY, None, Some(buf.as_mut_ptr() as *mut _), Some(&mut len)).is_ok() && len >= 1 && buf[0] & 1 == 1 {
+            return true;
+        }
     }
-    let mut i = 0;
-    loop {
+    false
+}
+
+/// All string values of an open key as (name, command line). A value that does not fit the
+/// buffers is skipped; it never ends the enumeration.
+unsafe fn string_values(key: HKEY) -> Vec<(String, String)> {
+    let mut out = Vec::new();
+    for i in 0..4096u32 {
         let mut name = [0u16; 512];
         let mut nlen = name.len() as u32;
         let mut data = [0u16; 2048];
         let mut dlen = (data.len() * 2) as u32;
         let mut ty = 0u32;
         let r = RegEnumValueW(key, i, Some(gcore::windows::core::PWSTR(name.as_mut_ptr())), &mut nlen, None, Some(&mut ty), Some(data.as_mut_ptr() as *mut u8), Some(&mut dlen));
-        if r.is_err() {
-            break;
+        if r == ERROR_MORE_DATA {
+            continue; // oversized name or data: skip just this value
         }
-        i += 1;
-        if ty == REG_SZ.0 || ty == REG_EXPAND_SZ.0 {
-            let mut cmd = gcore::from_w(&data);
-            if ty == REG_EXPAND_SZ.0 {
-                cmd = expand_env(&cmd);
-            }
-            if !cmd.trim().is_empty() {
-                spawn(&cmd);
-            }
+        if r.is_err() {
+            break; // ERROR_NO_MORE_ITEMS (or the key went away)
+        }
+        if ty != REG_SZ.0 && ty != REG_EXPAND_SZ.0 {
+            continue;
+        }
+        let mut cmd = gcore::from_w(data.get(..dlen as usize / 2).unwrap_or(&data));
+        if ty == REG_EXPAND_SZ.0 {
+            cmd = ui::expand_env(&cmd);
+        }
+        if !cmd.trim().is_empty() {
+            out.push((gcore::from_w(&name), cmd));
+        }
+    }
+    out
+}
+
+/// Run the entries of a Run key that the user has not disabled.
+unsafe fn run_key(root: HKEY, view: REG_SAM_FLAGS, approved: &str) {
+    let p = w(&format!("{CURVER}\\Run"));
+    let mut key = HKEY::default();
+    if RegOpenKeyExW(root, pcw(&p), Some(0), KEY_READ | view, &mut key).is_err() {
+        return;
+    }
+    let values = string_values(key);
+    let _ = RegCloseKey(key);
+    for (name, cmd) in values {
+        if !startup_disabled(approved, &name) {
+            spawn(&cmd);
+        }
+    }
+}
+
+/// Run and remove the entries of a RunOnce key. Nothing is run from a key we may not write
+/// to (HKLM as a standard user): it could not be removed and would run at every logon.
+unsafe fn run_once(root: HKEY, view: REG_SAM_FLAGS) {
+    let p = w(&format!("{CURVER}\\RunOnce"));
+    let mut key = HKEY::default();
+    if RegOpenKeyExW(root, pcw(&p), Some(0), KEY_READ | KEY_SET_VALUE | view, &mut key).is_err() {
+        return;
+    }
+    for (name, cmd) in string_values(key) {
+        let n = w(&name);
+        if name.starts_with('!') {
+            // "!" = keep the entry until the command was started.
+            spawn(&cmd);
+            let _ = RegDeleteValueW(key, pcw(&n));
+        } else if RegDeleteValueW(key, pcw(&n)).is_ok() {
+            spawn(&cmd);
         }
     }
     let _ = RegCloseKey(key);
 }
 
-fn expand_env(s: &str) -> String {
-    let src = w(s);
-    let mut out = vec![0u16; 4096];
-    let n = unsafe { gcore::windows::Win32::System::Environment::ExpandEnvironmentStringsW(pcw(&src), Some(&mut out)) } as usize;
-    if n == 0 || n > out.len() {
-        s.to_string()
-    } else {
-        gcore::from_w(&out)
-    }
-}
-
-/// What explorer does at logon: Run keys + Startup folders. Once per logon session.
+/// What explorer does at logon: RunOnce, Run keys, Startup folders. Once per logon session.
 unsafe fn run_startup_once() {
     let marker = w("GopherShellStartupDone");
     if GlobalFindAtomW(pcw(&marker)) != 0 {
         return;
     }
     GlobalAddAtomW(pcw(&marker));
-    std::thread::spawn(|| unsafe {
-        const RUN: &str = "Software\\Microsoft\\Windows\\CurrentVersion\\Run";
-        run_key(HKEY_LOCAL_MACHINE, RUN, KEY_WOW64_64KEY);
-        run_key(HKEY_LOCAL_MACHINE, RUN, KEY_WOW64_32KEY);
-        run_key(HKEY_CURRENT_USER, RUN, REG_SAM_FLAGS(0));
+    let _ = std::thread::Builder::new().name("startup".into()).spawn(|| unsafe {
+        run_once(HKEY_LOCAL_MACHINE, KEY_WOW64_64KEY);
+        run_once(HKEY_LOCAL_MACHINE, KEY_WOW64_32KEY);
+        run_key(HKEY_LOCAL_MACHINE, KEY_WOW64_64KEY, "Run");
+        run_key(HKEY_LOCAL_MACHINE, KEY_WOW64_32KEY, "Run32");
+        run_key(HKEY_CURRENT_USER, REG_SAM_FLAGS(0), "Run");
         for csidl in [0x18u32, 0x07] {
             // common startup, user startup
             let dir = gcore::special_folder(csidl);
             if let Ok(rd) = std::fs::read_dir(&dir) {
                 for e in rd.flatten() {
                     let p = e.path();
-                    let name = p.file_name().and_then(|x| x.to_str()).unwrap_or("").to_ascii_lowercase();
-                    if name != "desktop.ini" && p.is_file() {
+                    let name = p.file_name().and_then(|x| x.to_str()).unwrap_or("").to_string();
+                    if !name.eq_ignore_ascii_case("desktop.ini") && p.is_file() && !startup_disabled("StartupFolder", &name) {
                         gcore::shell_exec("open", &p.to_string_lossy(), "", &dir);
                     }
                 }
             }
         }
+        run_once(HKEY_CURRENT_USER, REG_SAM_FLAGS(0));
     });
 }
 
@@ -247,22 +401,25 @@ fn main() {
         if GetLastError() == ERROR_ALREADY_EXISTS {
             return;
         }
+        // Shell links, window property stores and Core Audio are COM (single-threaded apartment).
+        let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
         let icc = INITCOMMONCONTROLSEX { dwSize: std::mem::size_of::<INITCOMMONCONTROLSEX>() as u32, dwICC: ICC_WIN95_CLASSES };
         let _ = InitCommonControlsEx(&icc);
         gcore::modern_menus(true);
 
         let tray = w("Shell_TrayWnd");
         let shell_mode = FindWindowW(pcw(&tray), PCWSTR::null()).map(|h| h.is_invalid()).unwrap_or(true);
-        SHELL_MODE = shell_mode;
+        SHELL_MODE.store(shell_mode, Ordering::Relaxed);
 
+        thumbs::create();
+        overflow::create();
         let tb = taskbar::create(shell_mode);
-        TASKBAR = tb;
+        TASKBAR.store(tb.0 as isize, Ordering::Relaxed);
         startmenu::create();
-        let mut hook = None;
         if shell_mode {
             let desk = desktop::create(false);
             become_shell(tb, desk);
-            hook = SetWindowsHookExW(WH_KEYBOARD_LL, Some(kb_hook), Some(gcore::hinst()), 0).ok();
+            start_hook_thread();
             run_startup_once();
         }
         // Trim the startup working set: the shell idles almost all of the time.
@@ -270,8 +427,10 @@ fn main() {
 
         gcore::run_loop();
 
-        if let Some(h) = hook {
-            let _ = UnhookWindowsHookEx(h);
+        // Let the hook thread unhook and end (process exit would remove the hook anyway).
+        let hook_thread = HOOK_THREAD.load(Ordering::Relaxed);
+        if hook_thread != 0 {
+            let _ = PostThreadMessageW(hook_thread, WM_QUIT, WPARAM(0), LPARAM(0));
         }
     }
 }

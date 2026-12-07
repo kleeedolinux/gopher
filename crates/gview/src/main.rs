@@ -1,10 +1,11 @@
-//! gview: a small, fast photo viewer (WIC decode, GDI paint).
+//! gview: a small, fast photo viewer (WIC decode with fallback decoders, GDI paint).
 //!
 //! Opens by decoding straight to the fit-to-window size; full resolution is decoded
 //! lazily on a worker thread only when the user zooms in past what that buffer shows.
 #![cfg_attr(not(test), windows_subsystem = "windows")]
 
 mod decode;
+mod fallback;
 
 use decode::{fit_scale, Img, Wic, BG};
 use gcore::windows::core::{w as wide, BOOL, PCWSTR};
@@ -33,6 +34,12 @@ const MAX_ZOOM: f64 = 32.0;
 const EXTS: &[&str] = &[
     "jpg", "jpeg", "jpe", "jfif", "png", "bmp", "dib", "gif", "tif", "tiff", "ico", "webp", "heic", "heif", "avif",
     "jxr", "wdp", "hdp", "dds",
+    // Fallback decoders (no WIC codec).
+    "hif", "tga", "qoi", "ppm", "pgm", "pbm", "pnm", "pam", "hdr", "exr", "ff", "svg", "svgz", "jxl", "jp2", "j2k",
+    "j2c", "jpf", "jpx", "psd", "psb", "pcx",
+    // Camera raw (WIC raw codec).
+    "dng", "cr2", "cr3", "crw", "nef", "nrw", "arw", "sr2", "srf", "orf", "rw2", "raf", "pef", "srw", "erf", "kdc",
+    "mrw", "x3f", "rwl", "3fr",
 ];
 
 #[derive(Clone, Copy, PartialEq)]
@@ -46,6 +53,8 @@ struct Job {
     path: String,
     fit: Option<(i32, i32)>,
     rot: u8,
+    /// Vector image: rasterize above the nominal size (sharp zoom).
+    up: bool,
     gen: u32,
     kind: Kind,
 }
@@ -100,7 +109,7 @@ fn worker(hwnd: isize, gen: Arc<AtomicU32>) -> Sender<Job> {
             if job.gen != gen.load(Ordering::Relaxed) {
                 continue; // the user already moved on
             }
-            let img = wic.as_ref().and_then(|x| x.decode(&job.path, job.fit, job.rot));
+            let img = decode::open(wic.as_ref(), &job.path, job.fit, job.rot, job.up);
             let done = Box::into_raw(Box::new(Done { path: job.path, rot: job.rot, kind: job.kind, img }));
             if PostMessageW(Some(HWND(hwnd as *mut c_void)), WM_DECODED, WPARAM(0), LPARAM(done as isize)).is_err() {
                 drop(Box::from_raw(done));
@@ -231,14 +240,26 @@ impl App {
 
     // ---------- loading ----------
 
-    fn send(&mut self, path: String, fit: Option<(i32, i32)>, rot: u8, kind: Kind) {
+    fn send(&mut self, path: String, fit: Option<(i32, i32)>, rot: u8, up: bool, kind: Kind) {
         let gen = self.gen.load(Ordering::Relaxed);
-        let _ = self.tx.send(Job { path, fit, rot, gen, kind });
+        let _ = self.tx.send(Job { path, fit, rot, up, gen, kind });
     }
 
     /// Ask the worker for a sharper buffer when the current one is being magnified.
     fn ensure_quality(&mut self) {
         let Some(cur) = &self.cur else { return };
+        if cur.vec {
+            // Vector: re-rasterize at the zoomed size instead of decoding "full resolution".
+            let (fw, fh) = (cur.fw as f64, cur.fh as f64);
+            let s = fallback::vec_scale(fw, fh, self.zoom);
+            if !self.pend_fit && (cur.w as f64) < fw * s * 0.98 {
+                self.pend_fit = true;
+                let bx = ((fw * s).ceil() as i32, (fh * s).ceil() as i32);
+                let (path, rot) = (self.path.clone(), self.rot);
+                self.send(path, Some(bx), rot, true, Kind::Fit);
+            }
+            return;
+        }
         if self.full.is_some() || cur.w >= cur.fw {
             return;
         }
@@ -250,11 +271,11 @@ impl App {
             if !self.pend_fit {
                 self.pend_fit = true;
                 let v = self.view();
-                self.send(path, Some(v), rot, Kind::Fit);
+                self.send(path, Some(v), rot, false, Kind::Fit);
             }
         } else if !self.pend_full {
             self.pend_full = true;
-            self.send(path, None, rot, Kind::Full);
+            self.send(path, None, rot, false, Kind::Full);
         }
     }
 
@@ -277,7 +298,7 @@ impl App {
             Some(i) => Some(self.cache.swap_remove(i).1),
             None => {
                 let v = self.view();
-                self.wic.as_ref().and_then(|x| x.decode(&path, Some(v), 0))
+                decode::open(self.wic.as_ref(), &path, Some(v), 0, false)
             }
         };
         self.failed = self.cur.is_none();
@@ -354,7 +375,7 @@ impl App {
         let p = self.path_at(j as usize);
         if !self.cache.iter().any(|c| c.0 == p) {
             let v = self.view();
-            self.send(p, Some(v), 0, Kind::Prefetch);
+            self.send(p, Some(v), 0, false, Kind::Prefetch);
         }
     }
 
@@ -478,10 +499,22 @@ impl App {
     }
 
     unsafe fn open_dialog(&mut self) {
+        let filter = EXTS.iter().map(|e| format!("*.{e}")).collect::<Vec<_>>().join(";");
+        // Gopher's own chooser, starting in the current image's folder.
+        match gcore::pick_files(Some(self.hwnd), false, &self.dir, &filter) {
+            gcore::Pick::Chosen(paths) => {
+                if let Some(p) = paths.first() {
+                    self.open(p);
+                }
+                return;
+            }
+            gcore::Pick::Cancelled => return,
+            gcore::Pick::Unavailable => {} // no gfiles.exe next to us: system dialog
+        }
         let Ok(dlg) = CoCreateInstance::<_, IFileOpenDialog>(&FileOpenDialog, None, CLSCTX_INPROC_SERVER) else {
             return;
         };
-        let spec = w(&EXTS.iter().map(|e| format!("*.{e}")).collect::<Vec<_>>().join(";"));
+        let spec = w(&filter);
         let types = [
             COMDLG_FILTERSPEC { pszName: wide!("Images"), pszSpec: pcw(&spec) },
             COMDLG_FILTERSPEC { pszName: wide!("All files"), pszSpec: wide!("*.*") },
@@ -538,7 +571,7 @@ impl App {
     unsafe fn copy(&mut self) {
         if self.full.is_none() && self.cur.as_ref().is_some_and(|c| c.w < c.fw) {
             let old = SetCursor(LoadCursorW(None, IDC_WAIT).ok());
-            self.full = self.wic.as_ref().and_then(|x| x.decode(&self.path, None, self.rot));
+            self.full = decode::open(self.wic.as_ref(), &self.path, None, self.rot, false);
             SetCursor(Some(old));
         }
         let Some(img) = self.full.as_ref().or(self.cur.as_ref()) else { return };
@@ -837,7 +870,7 @@ fn bench(file: &str, out: Option<&String>) {
                 s += &format!("com+wic init: {:.1} ms\n", ms(t0));
                 let mut run = |label: &str, fit: Option<(i32, i32)>| {
                     let t = Instant::now();
-                    match wic.decode(file, fit, 0) {
+                    match decode::open(Some(&wic), file, fit, 0, false) {
                         Some(i) => {
                             s += &format!(
                                 "{label}: {:.1} ms -> {}x{} of {}x{} ({:.1} MB)\n",

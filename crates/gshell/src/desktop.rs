@@ -1,4 +1,5 @@
 //! The desktop window: wallpaper (painted by win32k itself, zero bytes held by us) + icons.
+use crate::icons::Img;
 use crate::ui::*;
 use gcore::windows::Win32::Foundation::*;
 use gcore::windows::Win32::Graphics::Gdi::*;
@@ -9,7 +10,8 @@ use gcore::{rect, sc, text};
 struct Item {
     name: String,
     path: String,
-    icon: HICON,
+    /// Rendered at the exact size it is shown at.
+    icon: Option<Img>,
 }
 
 pub struct Dt {
@@ -57,10 +59,8 @@ unsafe fn reload(s: &mut Dt, force: bool) {
     if !force && names.len() == s.items.len() && names.iter().zip(&s.items).all(|(a, b)| a.1 == b.path) {
         return;
     }
-    for it in s.items.drain(..) {
-        let _ = DestroyIcon(it.icon);
-    }
-    s.items = names.into_iter().map(|(name, path)| Item { icon: gcore::icon_for(&path, false), name, path }).collect();
+    let isz = sc(s.hwnd, 32);
+    s.items = names.into_iter().map(|(name, path)| Item { icon: unsafe { Img::from_file(&path, isz) }, name, path }).collect();
     s.sel = None;
     let _ = InvalidateRect(Some(s.hwnd), None, true);
 }
@@ -69,17 +69,36 @@ fn cell(s: &Dt) -> (i32, i32) {
     (sc(s.hwnd, 78), sc(s.hwnd, 90))
 }
 
-fn item_rect(s: &Dt, i: usize) -> RECT {
-    let (cw, ch) = cell(s);
+/// Where the icons are laid out, in client coordinates: the PRIMARY monitor's work area.
+/// The window spans the whole virtual screen, whose origin is not the primary monitor's
+/// when another monitor sits to the left of or above it.
+fn icon_area(s: &Dt) -> RECT {
     let rc = gcore::client(s.hwnd);
-    // Leave room for the taskbar at the bottom of the primary monitor.
-    let rows = ((rc.bottom - sc(s.hwnd, 48)) / ch).max(1) as usize;
+    if s.test {
+        return rect(0, 0, rc.right, rc.bottom - sc(s.hwnd, 48));
+    }
+    unsafe {
+        let mut wa = RECT::default();
+        if SystemParametersInfoW(SPI_GETWORKAREA, 0, Some(&mut wa as *mut _ as *mut _), SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS(0)).is_err() || wa.right <= wa.left {
+            wa = rect(0, 0, GetSystemMetrics(SM_CXSCREEN), GetSystemMetrics(SM_CYSCREEN) - sc(s.hwnd, 40));
+        }
+        let mut p = POINT { x: wa.left, y: wa.top };
+        let _ = ScreenToClient(s.hwnd, &mut p);
+        rect(p.x, p.y, p.x + wa.right - wa.left, p.y + wa.bottom - wa.top)
+    }
+}
+
+fn item_rect(s: &Dt, area: &RECT, i: usize) -> RECT {
+    let (cw, ch) = cell(s);
+    let rows = ((area.bottom - area.top - sc(s.hwnd, 8)) / ch).max(1) as usize;
     let (c, r) = ((i / rows) as i32, (i % rows) as i32);
-    rect(c * cw, r * ch + sc(s.hwnd, 4), (c + 1) * cw, (r + 1) * ch + sc(s.hwnd, 4))
+    let (x, y) = (area.left + c * cw, area.top + r * ch + sc(s.hwnd, 4));
+    rect(x, y, x + cw, y + ch)
 }
 
 fn hit(s: &Dt, x: i32, y: i32) -> Option<usize> {
-    (0..s.items.len()).find(|&i| gcore::pt_in(&item_rect(s, i), x, y))
+    let area = icon_area(s);
+    (0..s.items.len()).find(|&i| gcore::pt_in(&item_rect(s, &area, i), x, y))
 }
 
 unsafe fn paint(s: &mut Dt) {
@@ -90,15 +109,18 @@ unsafe fn paint(s: &mut Dt) {
     }
     let old = SelectObject(dc, s.f_text.into());
     let isz = sc(s.hwnd, 32);
+    let area = icon_area(s);
     for (i, it) in s.items.iter().enumerate() {
-        let r = item_rect(s, i);
+        let r = item_rect(s, &area, i);
         if s.sel == Some(i) {
             // Translucent-looking selection: a light frame + tint, like Win10.
             let b = CreateSolidBrush(gcore::rgb(120, 170, 220));
             FrameRect(dc, &r, b);
             let _ = DeleteObject(b.into());
         }
-        let _ = DrawIconEx(dc, r.left + (r.right - r.left - isz) / 2, r.top + sc(s.hwnd, 6), it.icon, isz, isz, 0, None, DI_NORMAL);
+        if let Some(img) = &it.icon {
+            img.draw_fit(dc, r.left + (r.right - r.left - isz) / 2, r.top + sc(s.hwnd, 6), isz);
+        }
         let tr = rect(r.left + 2, r.top + isz + sc(s.hwnd, 10), r.right - 2, r.bottom);
         let fmt = DT_CENTER | DT_WORDBREAK | DT_END_ELLIPSIS | DT_EDITCONTROL;
         text(dc, &it.name, &rect(tr.left + 1, tr.top + 1, tr.right + 1, tr.bottom + 1), gcore::rgb(0, 0, 0), fmt);
@@ -164,6 +186,8 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
         }
         WM_ACTIVATE => {
             if wp.0 & 0xffff != 0 {
+                // Take the keyboard focus (F5, Enter); returning without it left the keys dead.
+                let _ = SetFocus(Some(hwnd));
                 reload(s, false);
             }
             LRESULT(0)
@@ -182,8 +206,8 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
             LRESULT(0)
         }
         WM_LBUTTONDBLCLK => {
-            if let Some(i) = hit(s, x, y) {
-                gcore::open(&s.items[i].path);
+            if let Some(it) = hit(s, x, y).and_then(|i| s.items.get(i)) {
+                gcore::open(&it.path);
             }
             LRESULT(0)
         }
@@ -194,7 +218,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                 Some(i) => {
                     s.sel = Some(i);
                     let _ = InvalidateRect(Some(hwnd), None, true);
-                    let path = s.items[i].path.clone();
+                    let Some(path) = s.items.get(i).map(|it| it.path.clone()) else { return LRESULT(0) };
                     match popup(hwnd, &[(1, "Open"), (2, "Run as administrator"), (3, "Show in Files"), (0, "-"), (4, "Properties")], p.x, p.y, TRACK_POPUP_MENU_FLAGS(0)) {
                         1 => {
                             gcore::open(&path);
@@ -217,8 +241,8 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
             match VIRTUAL_KEY(wp.0 as u16) {
                 VK_F5 => reload(s, true),
                 VK_RETURN => {
-                    if let Some(i) = s.sel {
-                        gcore::open(&s.items[i].path);
+                    if let Some(it) = s.sel.and_then(|i| s.items.get(i)) {
+                        gcore::open(&it.path);
                     }
                 }
                 _ => {}
@@ -231,6 +255,13 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
             LRESULT(0)
         }
         _ => DefWindowProcW(hwnd, msg, wp, lp),
+    }
+}
+
+/// Destroy the desktop window (leaving the shell): GetShellWindow() is NULL afterwards.
+pub unsafe fn destroy() {
+    if let Some(s) = (*std::ptr::addr_of_mut!(DT)).take() {
+        let _ = DestroyWindow(s.hwnd);
     }
 }
 

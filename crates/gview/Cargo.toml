@@ -3,9 +3,31 @@ name = "gview"
 version.workspace = true
 edition.workspace = true
 
+# Fallback decoders for formats without a WIC codec (WIC always goes first).
+# Every heavy one is a feature, so it can be dropped without touching the code.
+# Always on (the `image` features below): WebP, TGA, QOI, PNM, Radiance HDR, farbfeld;
+# PSD and PCX are decoded by hand in src/fallback.rs.
+# Not here: AVIF. The only mature pure-Rust AV1 decoder (rav1d) has unconditional
+# build-dependencies (cc, nasm-rs -> jobserver -> getrandom) that do not build for the
+# host toolchain on this machine.
+[features]
+default = ["svg-text", "jxl", "jp2", "heic", "exr"]
+svg = ["dep:resvg"]
+# SVG <text>: shaping + system font lookup (the larger half of the SVG cost).
+svg-text = ["svg", "resvg/text", "resvg/system-fonts", "resvg/memmap-fonts"]
+jxl = ["dep:jxl-oxide"]
+jp2 = ["dep:hayro-jpeg2000"]
+heic = ["dep:zune-heic"]
+exr = ["image/exr"]
+
 [dependencies]
 gcore.workspace = true
 windows.workspace = true
+image = { version = "0.25", default-features = false, features = ["tga", "qoi", "pnm", "hdr", "ff", "webp"] }
+resvg = { version = "0.50", optional = true, default-features = false, features = ["svgz"] }
+jxl-oxide = { version = "0.12", optional = true, default-features = false }
+hayro-jpeg2000 = { version = "0.5", optional = true, default-features = false, features = ["std"] }
+zune-heic = { version = "0.5", optional = true }
 
 [build-dependencies]
 embed-manifest.workspace = true

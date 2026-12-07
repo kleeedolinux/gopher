@@ -317,6 +317,26 @@ fn close_tab(app: &mut App, i: usize) {
 
 // ---------- files ----------
 
+/// Folder the chooser starts in: next to the current file, else Documents.
+fn start_dir(app: &App) -> String {
+    let cur = app.tabs.get(app.cur).map(|t| t.path.as_str()).unwrap_or("");
+    match std::path::Path::new(cur).parent() {
+        Some(d) if !d.as_os_str().is_empty() => d.to_string_lossy().into_owned(),
+        _ => gcore::special_folder(5), // CSIDL_PERSONAL
+    }
+}
+
+/// Gopher's own chooser; the system dialog only when gfiles.exe is not installed.
+fn pick(app: &App, saving: bool, init: &str) -> Vec<String> {
+    // "*.txt" only for an untitled tab, so a typed name without extension becomes .txt
+    let filter = if saving && init.is_empty() { "*.txt" } else { "" };
+    match gcore::pick_files(Some(app.hwnd), saving, &start_dir(app), filter) {
+        gcore::Pick::Chosen(v) => v,
+        gcore::Pick::Cancelled => Vec::new(),
+        gcore::Pick::Unavailable => file_dialog(app, saving, init).into_iter().collect(),
+    }
+}
+
 fn file_dialog(app: &App, saving: bool, init: &str) -> Option<String> {
     let mut buf = vec![0u16; 2048];
     for (i, c) in init.encode_utf16().take(2000).enumerate() {
@@ -356,7 +376,7 @@ fn save(app: &mut App, i: usize, save_as: bool) -> bool {
         None => return false,
     };
     if save_as || path.is_empty() {
-        match file_dialog(app, true, &path) {
+        match pick(app, true, &path).into_iter().next() {
             Some(p) => path = p,
             None => return false,
         }
@@ -483,7 +503,7 @@ fn command(app: &mut App, id: u32) {
             new_tab(app);
         }
         ID_OPEN => {
-            if let Some(p) = file_dialog(app, false, "") {
+            for p in pick(app, false, "") {
                 open_path(app, &p);
             }
         }
@@ -1036,10 +1056,12 @@ fn main() {
         if !new_tab(a) {
             return;
         }
+        // show first: a big file then loads behind a visible window instead of a missing one
+        let _ = ShowWindow(hwnd, SW_SHOW);
+        let _ = UpdateWindow(hwnd);
         for f in &files {
             open_path(a, f);
         }
-        let _ = ShowWindow(hwnd, SW_SHOW);
         let _ = SetFocus(Some(a.edit()));
 
         let acc = accelerators();

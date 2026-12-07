@@ -190,11 +190,27 @@ pub type WndProc = unsafe extern "system" fn(HWND, u32, WPARAM, LPARAM) -> LRESU
 pub fn register_class(name: &str, proc_: WndProc, style: WNDCLASS_STYLES) {
     let n = w(name);
     unsafe {
+        // The app icon is resource id 1 of the exe (see build_common.rs). Absent -> null handle,
+        // which simply leaves the class without an icon.
+        let icon = |cx: SYSTEM_METRICS_INDEX, cy: SYSTEM_METRICS_INDEX| {
+            LoadImageW(
+                Some(hinst()),
+                PCWSTR(1 as *const u16),
+                IMAGE_ICON,
+                GetSystemMetrics(cx),
+                GetSystemMetrics(cy),
+                LR_SHARED,
+            )
+            .map(|h| HICON(h.0))
+            .unwrap_or_default()
+        };
         let wc = WNDCLASSEXW {
             cbSize: std::mem::size_of::<WNDCLASSEXW>() as u32,
             style,
             lpfnWndProc: Some(proc_),
             hInstance: hinst(),
+            hIcon: icon(SM_CXICON, SM_CYICON),
+            hIconSm: icon(SM_CXSMICON, SM_CYSMICON),
             hCursor: LoadCursorW(None, IDC_ARROW).unwrap_or_default(),
             lpszClassName: pcw(&n),
             ..Default::default()
@@ -347,5 +363,78 @@ pub fn dark_titlebar(hwnd: HWND, dark: bool) {
     unsafe {
         use windows::Win32::Graphics::Dwm::{DwmSetWindowAttribute, DWMWINDOWATTRIBUTE};
         let _ = DwmSetWindowAttribute(hwnd, DWMWINDOWATTRIBUTE(20), &v as *const i32 as *const _, 4);
+    }
+}
+
+// ---------- Gopher's own file chooser ----------
+
+pub enum Pick {
+    /// Full paths chosen by the user.
+    Chosen(Vec<String>),
+    Cancelled,
+    /// gfiles.exe is not installed next to this app: fall back to the system dialog.
+    Unavailable,
+}
+
+/// Open the Gopher file chooser (`gfiles.exe --pick`) instead of the Explorer dialog.
+/// `filter` looks like "*.png;*.jpg" (empty = all files). The owner window is disabled and
+/// keeps repainting while the chooser is open.
+pub fn pick_files(owner: Option<HWND>, save: bool, dir: &str, filter: &str) -> Pick {
+    use std::io::Read;
+    use std::process::{Command, Stdio};
+    use windows::Win32::UI::Input::KeyboardAndMouse::EnableWindow;
+    let exe = sibling("gfiles.exe");
+    if !std::path::Path::new(&exe).exists() {
+        return Pick::Unavailable;
+    }
+    let mut cmd = Command::new(&exe);
+    cmd.arg("--pick");
+    if save {
+        cmd.arg("--save");
+    }
+    if !dir.is_empty() {
+        cmd.arg("--dir").arg(dir);
+    }
+    if !filter.is_empty() {
+        cmd.arg("--filter").arg(filter);
+    }
+    let Ok(mut child) = cmd.stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::null()).spawn() else {
+        return Pick::Unavailable;
+    };
+    let reader = child.stdout.take().map(|mut out| {
+        std::thread::spawn(move || {
+            let mut s = String::new();
+            let _ = out.read_to_string(&mut s);
+            s
+        })
+    });
+    unsafe {
+        if let Some(h) = owner {
+            let _ = EnableWindow(h, false);
+        }
+        let status = loop {
+            let mut m = MSG::default();
+            while PeekMessageW(&mut m, None, 0, 0, PM_REMOVE).as_bool() {
+                let _ = TranslateMessage(&m);
+                DispatchMessageW(&m);
+            }
+            match child.try_wait() {
+                Ok(Some(st)) => break Some(st),
+                Ok(None) => {}
+                Err(_) => break None,
+            }
+            MsgWaitForMultipleObjects(None, false, 50, QS_ALLINPUT);
+        };
+        if let Some(h) = owner {
+            let _ = EnableWindow(h, true);
+            let _ = SetForegroundWindow(h);
+        }
+        let text = reader.and_then(|t| t.join().ok()).unwrap_or_default();
+        let files: Vec<String> = text.lines().map(str::trim).filter(|l| !l.is_empty()).map(String::from).collect();
+        match status {
+            Some(st) if st.success() && !files.is_empty() => Pick::Chosen(files),
+            Some(_) => Pick::Cancelled,
+            None => Pick::Unavailable,
+        }
     }
 }

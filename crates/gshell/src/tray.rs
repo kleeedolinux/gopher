@@ -13,6 +13,24 @@ pub struct TrayIcon {
     pub tip: String,
     pub version: u32,
     pub hidden: bool,
+    /// Lives in the "show hidden icons" panel instead of on the bar.
+    pub overflow: bool,
+    /// Persistence key (shell mode): owner exe path + uID or GUID.
+    pub key: String,
+    /// Test mode: explorer's toolbar that really owns this icon (null in shell mode)...
+    pub bar: HWND,
+    /// ...and the command id of its button there.
+    pub cmd: u32,
+    /// `icon` rendered at the size it is shown at (built on first paint).
+    pub img: Option<crate::icons::Img>,
+}
+
+/// Paint an icon 1:1 at `size` pixels (never stretched by GDI).
+pub unsafe fn draw(ic: &mut TrayIcon, dc: gcore::windows::Win32::Graphics::Gdi::HDC, x: i32, y: i32, size: i32) {
+    if ic.img.as_ref().map(|i| i.size) != Some(size) {
+        ic.img = crate::icons::Img::from_icon(ic.icon, size);
+    }
+    crate::icons::draw_or_icon(dc, ic.img.as_ref(), ic.icon, x, y, size);
 }
 
 const SIG: u32 = 0x3475_3423;
@@ -43,6 +61,36 @@ fn u32_at(d: &[u8], off: usize) -> u32 {
     d.get(off..off + 4).map(|b| u32::from_le_bytes([b[0], b[1], b[2], b[3]])).unwrap_or(0)
 }
 
+// ---------- pinned set (shell mode) ----------
+
+const PIN_KEY: &str = "Software\\Gopher\\Tray";
+
+/// Has the user pinned this icon to the bar (HKCU\Software\Gopher\Tray)?
+unsafe fn is_pinned(key: &str) -> bool {
+    use gcore::windows::Win32::System::Registry::{RegGetValueW, HKEY_CURRENT_USER, RRF_RT_REG_DWORD};
+    let (k, n) = (gcore::w(PIN_KEY), gcore::w(key));
+    let (mut v, mut len) = (0u32, 4u32);
+    RegGetValueW(HKEY_CURRENT_USER, gcore::pcw(&k), gcore::pcw(&n), RRF_RT_REG_DWORD, None, Some(&mut v as *mut u32 as *mut _), Some(&mut len)).is_ok() && v != 0
+}
+
+/// Move an icon between the bar and the overflow panel and remember the choice.
+pub unsafe fn set_pinned(ic: &mut TrayIcon, pinned: bool) {
+    use gcore::windows::Win32::System::Registry::{RegDeleteKeyValueW, RegSetKeyValueW, HKEY_CURRENT_USER, REG_DWORD};
+    ic.overflow = !pinned;
+    if ic.key.is_empty() {
+        return;
+    }
+    let (k, n) = (gcore::w(PIN_KEY), gcore::w(&ic.key));
+    if pinned {
+        let v = 1u32;
+        let _ = RegSetKeyValueW(HKEY_CURRENT_USER, gcore::pcw(&k), gcore::pcw(&n), REG_DWORD.0, Some(&v as *const u32 as *const _), 4);
+    } else {
+        let _ = RegDeleteKeyValueW(HKEY_CURRENT_USER, gcore::pcw(&k), gcore::pcw(&n));
+    }
+}
+
+// ---------- Shell_NotifyIcon ----------
+
 /// Handle a WM_COPYDATA sent to Shell_TrayWnd. Returns (result, changed).
 pub unsafe fn on_copydata(icons: &mut Vec<TrayIcon>, lparam: LPARAM) -> (isize, bool) {
     let Some(cds) = (lparam.0 as *const COPYDATASTRUCT).as_ref() else { return (0, false) };
@@ -54,7 +102,7 @@ pub unsafe fn on_copydata(icons: &mut Vec<TrayIcon>, lparam: LPARAM) -> (isize, 
         return (0, false);
     }
     let msg = u32_at(all, 4);
-    let d = &all[8..];
+    let Some(d) = all.get(8..) else { return (0, false) };
     let hwnd = HWND(u32_at(d, OFF_HWND) as usize as *mut _);
     let uid = u32_at(d, OFF_UID);
     let flags = u32_at(d, OFF_FLAGS);
@@ -74,11 +122,15 @@ pub unsafe fn on_copydata(icons: &mut Vec<TrayIcon>, lparam: LPARAM) -> (isize, 
                 (NIM_MODIFY, None) => return (0, false),
                 (_, Some(i)) => i,
                 (_, None) => {
-                    icons.push(TrayIcon { hwnd, uid, guid, callback: 0, icon: HICON::default(), tip: String::new(), version: 0, hidden: false });
+                    // New icons start in the overflow panel unless the user pinned them before.
+                    let id = if by_guid { guid.iter().map(|b| format!("{b:02x}")).collect::<String>() } else { uid.to_string() };
+                    let key = format!("{}|{}", crate::ui::exe_of(hwnd), id);
+                    let overflow = !is_pinned(&key);
+                    icons.push(TrayIcon { hwnd, uid, guid, callback: 0, icon: HICON::default(), tip: String::new(), version: 0, hidden: false, overflow, key, bar: HWND::default(), cmd: 0, img: None });
                     icons.len() - 1
                 }
             };
-            let ic = &mut icons[idx];
+            let Some(ic) = icons.get_mut(idx) else { return (0, false) };
             if flags & NIF_MESSAGE != 0 {
                 ic.callback = u32_at(d, OFF_CALLBACK);
             }
@@ -88,6 +140,7 @@ pub unsafe fn on_copydata(icons: &mut Vec<TrayIcon>, lparam: LPARAM) -> (isize, 
                 }
                 let src = HICON(u32_at(d, OFF_ICON) as usize as *mut _);
                 ic.icon = CopyIcon(src).unwrap_or_default();
+                ic.img = None;
             }
             if flags & NIF_TIP != 0 {
                 if let Some(t) = d.get(OFF_TIP..OFF_TIP + 256) {
@@ -110,9 +163,9 @@ pub unsafe fn on_copydata(icons: &mut Vec<TrayIcon>, lparam: LPARAM) -> (isize, 
             }
             None => (0, false),
         },
-        NIM_SETVERSION => match pos {
-            Some(i) => {
-                icons[i].version = u32_at(d, OFF_VERSION);
+        NIM_SETVERSION => match pos.and_then(|i| icons.get_mut(i)) {
+            Some(ic) => {
+                ic.version = u32_at(d, OFF_VERSION);
                 (1, false)
             }
             None => (0, false),
@@ -134,13 +187,20 @@ pub unsafe fn prune(icons: &mut Vec<TrayIcon>) -> bool {
     n != icons.len()
 }
 
-/// Forward a mouse event on an icon to its owner, in the format its version expects.
+/// Forward a mouse event on an icon to its owner. (sx, sy) = cursor in screen coordinates.
 pub unsafe fn forward(ic: &TrayIcon, msg: u32, sx: i32, sy: i32) {
+    // The owner usually answers with a popup and needs the right to take the foreground.
+    let _ = AllowSetForegroundWindow(u32::MAX);
+    if !ic.bar.is_invalid() {
+        // Test mode: explorer owns the icon. Let explorer deliver the event exactly as it
+        // would for its own tray, by replaying it on the icon's button in explorer's toolbar.
+        return forward_explorer(ic, msg);
+    }
     if ic.callback == 0 {
         return;
     }
-    let _ = AllowSetForegroundWindow(u32::MAX);
     let send = |m: u32| {
+        // NOTIFYICON_VERSION_4 packs the anchor point and the icon id; older versions do not.
         let (wp, lp) = if ic.version >= 4 {
             (((sx as u16 as usize) | ((sy as u16 as usize) << 16)), ((m & 0xffff) | (ic.uid << 16)) as isize)
         } else {
@@ -149,7 +209,8 @@ pub unsafe fn forward(ic: &TrayIcon, msg: u32, sx: i32, sy: i32) {
         let _ = PostMessageW(Some(ic.hwnd), ic.callback, WPARAM(wp), LPARAM(lp));
     };
     send(msg);
-    if ic.version >= 4 {
+    // Version 3 and later also get the "semantic" notifications after the raw mouse message.
+    if ic.version >= 3 {
         match msg {
             WM_LBUTTONUP => send(0x400), // NIN_SELECT
             WM_RBUTTONUP => send(WM_CONTEXTMENU),
@@ -158,66 +219,280 @@ pub unsafe fn forward(ic: &TrayIcon, msg: u32, sx: i32, sy: i32) {
     }
 }
 
+/// Tooltip text of an icon. Mirrored icons ask explorer on demand (only while hovering).
+pub unsafe fn tip_of(ic: &TrayIcon) -> String {
+    if ic.bar.is_invalid() {
+        return ic.tip.clone();
+    }
+    remote_text(ic).filter(|t| !t.is_empty()).unwrap_or_else(|| ic.tip.clone())
+}
+
 // ---------- test mode: mirror explorer's tray ----------
 
-static mut MIRROR_RAW: Vec<(usize, u32, u32, usize)> = Vec::new();
+const TB_GETBUTTON: u32 = 0x417;
+const TB_BUTTONCOUNT: u32 = 0x418;
+const TB_COMMANDTOINDEX: u32 = 0x419;
+const TB_GETITEMRECT: u32 = 0x41D;
+const TB_GETBUTTONTEXTW: u32 = 0x44B;
+const REMOTE_SIZE: usize = 1024;
 
-/// While explorer is still the shell it owns every tray icon. Read them out of its
-/// notification toolbars so our bar shows the same icons. Returns true if the set changed.
-pub unsafe fn mirror_explorer(icons: &mut Vec<TrayIcon>) -> bool {
-    use gcore::windows::core::PCWSTR;
-    use gcore::windows::Win32::System::Diagnostics::Debug::ReadProcessMemory;
+/// (owner hwnd, uID, callback message, hIcon, in overflow panel, toolbar, command id)
+type Raw = (usize, u32, u32, usize, bool, usize, u32);
+static mut MIRROR_RAW: Vec<Raw> = Vec::new();
+
+/// Explorer process handle + a small buffer inside it, kept between polls.
+struct Remote {
+    pid: u32,
+    proc_: HANDLE,
+    buf: *mut core::ffi::c_void,
+}
+static mut REMOTE: Option<Remote> = None;
+
+pub unsafe fn drop_remote() {
+    use gcore::windows::Win32::System::Memory::{VirtualFreeEx, MEM_RELEASE};
+    if let Some(r) = (*std::ptr::addr_of_mut!(REMOTE)).take() {
+        let _ = VirtualFreeEx(r.proc_, r.buf, 0, MEM_RELEASE);
+        let _ = CloseHandle(r.proc_);
+    }
+}
+
+/// Cached (process handle, remote buffer) for the process that owns `tb`.
+unsafe fn remote_for(tb: HWND) -> Option<(HANDLE, *mut core::ffi::c_void)> {
     use gcore::windows::Win32::System::Memory::*;
     use gcore::windows::Win32::System::Threading::*;
-    use gcore::{pcw, w};
-    const TB_BUTTONCOUNT: u32 = 0x418;
-    const TB_GETBUTTON: u32 = 0x417;
+    let mut pid = 0u32;
+    GetWindowThreadProcessId(tb, Some(&mut pid));
+    if pid == 0 {
+        return None;
+    }
+    if let Some(r) = (*std::ptr::addr_of!(REMOTE)).as_ref() {
+        // Still the same, still running explorer?
+        if r.pid == pid && WaitForSingleObject(r.proc_, 0) == WAIT_TIMEOUT {
+            return Some((r.proc_, r.buf));
+        }
+        drop_remote();
+    }
+    let proc_ = OpenProcess(PROCESS_VM_OPERATION | PROCESS_VM_READ | PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_SYNCHRONIZE, false, pid).ok()?;
+    let buf = VirtualAllocEx(proc_, None, REMOTE_SIZE, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE);
+    if buf.is_null() {
+        let _ = CloseHandle(proc_);
+        return None;
+    }
+    *std::ptr::addr_of_mut!(REMOTE) = Some(Remote { pid, proc_, buf });
+    Some((proc_, buf))
+}
 
+/// Send to explorer without ever blocking on it: short timeout, give up at once if it is hung.
+unsafe fn ask(tb: HWND, m: u32, wp: usize, lp: isize) -> Option<usize> {
+    let mut r = 0usize;
+    (SendMessageTimeoutW(tb, m, WPARAM(wp), LPARAM(lp), SMTO_ABORTIFHUNG, 100, Some(&mut r)).0 != 0).then_some(r)
+}
+
+unsafe fn read_remote(proc_: HANDLE, at: *const core::ffi::c_void, out: &mut [u8]) -> bool {
+    use gcore::windows::Win32::System::Diagnostics::Debug::ReadProcessMemory;
+    let ok = ReadProcessMemory(proc_, at, out.as_mut_ptr() as *mut _, out.len(), None).is_ok();
+    ok
+}
+
+/// Client rectangle of the icon's button inside explorer's toolbar.
+unsafe fn remote_rect(ic: &TrayIcon) -> Option<RECT> {
+    // A burst of mouse moves over one icon asks explorer only once per second.
+    static mut LAST: (usize, u32, RECT, u32) = (0, 0, RECT { left: 0, top: 0, right: 0, bottom: 0 }, 0);
+    let now = gcore::windows::Win32::System::SystemInformation::GetTickCount();
+    let last = &mut *std::ptr::addr_of_mut!(LAST);
+    if last.0 == ic.bar.0 as usize && last.1 == ic.cmd && now.wrapping_sub(last.3) < 1000 {
+        return Some(last.2);
+    }
+    let (proc_, buf) = remote_for(ic.bar)?;
+    let idx = ask(ic.bar, TB_COMMANDTOINDEX, ic.cmd as usize, 0)? as isize;
+    if idx < 0 || ask(ic.bar, TB_GETITEMRECT, idx as usize, buf as isize)? == 0 {
+        return None;
+    }
+    let mut b = [0u8; 16];
+    if !read_remote(proc_, buf, &mut b) {
+        drop_remote();
+        return None;
+    }
+    let r = RECT { left: u32_at(&b, 0) as i32, top: u32_at(&b, 4) as i32, right: u32_at(&b, 8) as i32, bottom: u32_at(&b, 12) as i32 };
+    if r.right <= r.left || r.bottom <= r.top {
+        return None;
+    }
+    *last = (ic.bar.0 as usize, ic.cmd, r, now);
+    Some(r)
+}
+
+unsafe fn forward_explorer(ic: &TrayIcon, msg: u32) {
+    let Some(r) = remote_rect(ic) else { return };
+    let (x, y) = ((r.left + r.right) / 2, (r.top + r.bottom) / 2);
+    // MK_LBUTTON / MK_RBUTTON / MK_MBUTTON while the button is down.
+    let keys = match msg {
+        WM_LBUTTONDOWN | WM_LBUTTONDBLCLK => 0x1,
+        WM_RBUTTONDOWN | WM_RBUTTONDBLCLK => 0x2,
+        WM_MBUTTONDOWN | WM_MBUTTONDBLCLK => 0x10,
+        _ => 0usize,
+    };
+    let lp = ((x as u16 as u32) | ((y as u16 as u32) << 16)) as i32 as isize;
+    let _ = PostMessageW(Some(ic.bar), msg, WPARAM(keys), LPARAM(lp));
+}
+
+/// The tooltip explorer holds for the icon (the toolbar button's text).
+unsafe fn remote_text(ic: &TrayIcon) -> Option<String> {
+    let (proc_, buf) = remote_for(ic.bar)?;
+    // Icon tips are at most 128 characters, far below the remote buffer size.
+    let n = ask(ic.bar, TB_GETBUTTONTEXTW, ic.cmd as usize, buf as isize)? as isize;
+    if n <= 0 {
+        return None;
+    }
+    let mut b = [0u8; 512];
+    let bytes = (n as usize * 2).min(b.len());
+    let out = b.get_mut(..bytes)?;
+    if !read_remote(proc_, buf, out) {
+        drop_remote();
+        return None;
+    }
+    let wide: Vec<u16> = out.chunks_exact(2).map(|c| u16::from_le_bytes([c[0], c[1]])).collect();
+    Some(gcore::from_w(&wide))
+}
+
+/// Explorer's two notification toolbars: (toolbar, is the overflow panel).
+unsafe fn explorer_bars() -> Vec<(HWND, bool)> {
+    use gcore::windows::core::PCWSTR;
+    use gcore::{pcw, w};
     let find = |parent: Option<HWND>, class: &str| -> Option<HWND> {
         let c = w(class);
-        FindWindowExW(parent, None, pcw(&c), PCWSTR::null()).ok().filter(|h| !h.is_invalid())
+        unsafe { FindWindowExW(parent, None, pcw(&c), PCWSTR::null()).ok().filter(|h| !h.is_invalid()) }
     };
     let mut bars = Vec::new();
     if let Some(tb) = find(None, "Shell_TrayWnd").and_then(|t| find(Some(t), "TrayNotifyWnd")).and_then(|t| find(Some(t), "SysPager")).and_then(|t| find(Some(t), "ToolbarWindow32")) {
-        bars.push(tb);
+        bars.push((tb, false));
     }
     if let Some(tb) = find(None, "NotifyIconOverflowWindow").and_then(|t| find(Some(t), "ToolbarWindow32")) {
-        bars.push(tb);
+        bars.push((tb, true));
     }
-    let mut raw: Vec<(usize, u32, u32, usize)> = Vec::new();
-    for tb in bars {
-        let mut pid = 0u32;
-        GetWindowThreadProcessId(tb, Some(&mut pid));
-        let Ok(proc_) = OpenProcess(PROCESS_VM_OPERATION | PROCESS_VM_READ | PROCESS_QUERY_INFORMATION, false, pid) else { continue };
-        let remote = VirtualAllocEx(proc_, None, 64, MEM_COMMIT, PAGE_READWRITE);
-        if !remote.is_null() {
-            let n = SendMessageW(tb, TB_BUTTONCOUNT, None, None).0;
-            for i in 0..n.clamp(0, 128) {
-                if SendMessageW(tb, TB_GETBUTTON, Some(WPARAM(i as usize)), Some(LPARAM(remote as isize))).0 == 0 {
-                    continue;
-                }
-                // TBBUTTON (x64): iBitmap, idCommand, fsState, fsStyle, pad[6], dwData, iString
-                let mut btn = [0u8; 32];
-                if ReadProcessMemory(proc_, remote, btn.as_mut_ptr() as *mut _, 32, None).is_err() {
-                    continue;
-                }
-                let hidden = btn[8] & 0x08 != 0;
-                let data = usize::from_le_bytes(btn[16..24].try_into().unwrap_or([0; 8]));
-                // TRAYDATA (x64): hwnd(8) uID(4) uCallbackMessage(4) reserved(8) hIcon(8)
-                let mut td = [0u8; 32];
-                if hidden || data == 0 || ReadProcessMemory(proc_, data as *const _, td.as_mut_ptr() as *mut _, 32, None).is_err() {
-                    continue;
-                }
-                let hwnd = usize::from_le_bytes(td[0..8].try_into().unwrap_or([0; 8]));
-                let icon = usize::from_le_bytes(td[24..32].try_into().unwrap_or([0; 8]));
-                if hwnd != 0 && icon != 0 {
-                    raw.push((hwnd, u32_at(&td, 8), u32_at(&td, 12), icon));
-                }
-            }
-            let _ = VirtualFreeEx(proc_, remote, 0, MEM_RELEASE);
+    bars
+}
+
+/// Read every icon out of explorer's notification toolbars. None on any failure (explorer
+/// busy or restarting). `log` receives one line per toolbar and per button (diagnostics).
+unsafe fn scan_explorer(mut log: Option<&mut String>, use_cache: bool) -> Option<Vec<Raw>> {
+    use std::fmt::Write;
+    // Per toolbar: (toolbar, button count, which buttons are known to be stale). Explorer can
+    // carry hundreds of buttons of dead owners; while the count is unchanged they are not
+    // read again, so a poll costs a few calls per LIVE icon only.
+    static mut STALE: Vec<(usize, usize, Vec<bool>)> = Vec::new();
+    let cache = &mut *std::ptr::addr_of_mut!(STALE);
+    let rd = |b: &[u8; 32], off: usize| b.get(off..off + 8).and_then(|x| <[u8; 8]>::try_from(x).ok()).map(usize::from_le_bytes).unwrap_or(0);
+    let mut raw: Vec<Raw> = Vec::new();
+    for (tb, overflow) in explorer_bars() {
+        let (proc_, remote) = remote_for(tb)?;
+        let mut explorer = 0u32;
+        GetWindowThreadProcessId(tb, Some(&mut explorer));
+        let n = ask(tb, TB_BUTTONCOUNT, 0, 0)?;
+        if let Some(l) = log.as_deref_mut() {
+            let _ = writeln!(l, "toolbar {:?} overflow={} TB_BUTTONCOUNT={} explorer_pid={}", tb.0, overflow, n, explorer);
         }
-        let _ = CloseHandle(proc_);
+        let n = n.min(4096);
+        let slot = match cache.iter().position(|c| c.0 == tb.0 as usize) {
+            Some(k) => k,
+            None => {
+                cache.push((tb.0 as usize, n, vec![false; n]));
+                cache.len() - 1
+            }
+        };
+        let Some(entry) = cache.get_mut(slot) else { return None };
+        if !use_cache || entry.1 != n || entry.2.len() != n {
+            *entry = (tb.0 as usize, n, vec![false; n]);
+        }
+        let stale = &mut entry.2;
+        for i in 0..n {
+            if stale.get(i).copied().unwrap_or(false) {
+                continue;
+            }
+            let mut note = |why: &str, hwnd: usize, icon: usize, owner: u32| {
+                if let Some(l) = log.as_deref_mut() {
+                    let title = crate::ui::title_of(HWND(hwnd as *mut _));
+                    let class = crate::ui::class_of(HWND(hwnd as *mut _));
+                    let _ = writeln!(l, "  #{i}: {why} hwnd={hwnd:#x} class={class:?} title={title:?} hIcon={icon:#x} owner_pid={owner}");
+                }
+            };
+            match ask(tb, TB_GETBUTTON, i, remote as isize) {
+                None => return None,
+                Some(0) => {
+                    note("SKIP TB_GETBUTTON failed", 0, 0, 0);
+                    continue;
+                }
+                Some(_) => {}
+            }
+            // TBBUTTON (x64): iBitmap, idCommand, fsState, fsStyle, pad[6], dwData, iString
+            let mut btn = [0u8; 32];
+            if !read_remote(proc_, remote, &mut btn) {
+                drop_remote();
+                return None;
+            }
+            let data = rd(&btn, 16);
+            // TRAYDATA (x64): hwnd(8) uID(4) uCallbackMessage(4) reserved(8) hIcon(8)
+            let mut td = [0u8; 32];
+            if data == 0 || !read_remote(proc_, data as *const _, &mut td) {
+                note("SKIP no TRAYDATA", 0, 0, 0);
+                continue;
+            }
+            let (hwnd, icon) = (rd(&td, 0), rd(&td, 24));
+            let mut owner = 0u32;
+            GetWindowThreadProcessId(HWND(hwnd as *mut _), Some(&mut owner));
+            if btn[8] & 0x08 != 0 {
+                // TBSTATE_HIDDEN: explorer itself does not show it (e.g. NIS_HIDDEN icons,
+                // system icons the user turned off).
+                note("SKIP hidden by explorer (TBSTATE_HIDDEN)", hwnd, icon, owner);
+                continue;
+            }
+            if owner == 0 {
+                // The owner died without removing its icon. Explorer keeps such buttons until
+                // the mouse passes over them (there can be hundreds); they are not real icons.
+                note("SKIP owner window is gone (stale)", hwnd, icon, owner);
+                if let Some(f) = stale.get_mut(i) {
+                    *f = true;
+                }
+                continue;
+            }
+            if owner == explorer {
+                // Explorer's own system icons (network, volume, power...) are left out: the
+                // bar has its own network, volume and battery indicators, each exactly once.
+                note("SKIP explorer-owned system icon", hwnd, icon, owner);
+                continue;
+            }
+            if hwnd == 0 || icon == 0 {
+                note("SKIP no window / no icon", hwnd, icon, owner);
+                continue;
+            }
+            note("SHOW", hwnd, icon, owner);
+            raw.push((hwnd, u32_at(&td, 8), u32_at(&td, 12), icon, overflow, tb.0 as usize, u32_at(&btn, 4)));
+        }
     }
+    Some(raw)
+}
+
+/// `gshell --tray-dump <file>`: what explorer's tray holds and what we would show of it.
+pub unsafe fn dump_explorer(path: &str) {
+    let mut log = String::new();
+    let shown = scan_explorer(Some(&mut log), false);
+    log.push_str(&match shown {
+        Some(v) => format!("mirrored: {} on the bar, {} in the overflow panel\n", v.iter().filter(|r| !r.4).count(), v.iter().filter(|r| r.4).count()),
+        None => "scan failed (explorer not reachable)\n".to_string(),
+    });
+    drop_remote();
+    let _ = std::fs::write(path, log);
+}
+
+/// While explorer is still the shell it owns every tray icon. Mirror its notification
+/// toolbars so our bar shows the same icons, split the same way (bar / overflow panel).
+/// Returns true if the set changed. Any failure leaves the current icons untouched.
+pub unsafe fn mirror_explorer(icons: &mut Vec<TrayIcon>) -> bool {
+    // Every 20th poll (once a minute) re-reads everything, in case explorer reshuffled its
+    // buttons without changing their number.
+    static mut POLLS: u32 = 0;
+    let polls = &mut *std::ptr::addr_of_mut!(POLLS);
+    *polls = polls.wrapping_add(1);
+    let Some(raw) = scan_explorer(None, *polls % 20 != 1) else { return false };
     let cache = &mut *std::ptr::addr_of_mut!(MIRROR_RAW);
     if *cache == raw {
         return false;
@@ -227,10 +502,24 @@ pub unsafe fn mirror_explorer(icons: &mut Vec<TrayIcon>) -> bool {
             let _ = DestroyIcon(ic.icon);
         }
     }
-    for &(hwnd, uid, callback, icon) in &raw {
+    for &(hwnd, uid, callback, icon, overflow, bar, cmd) in &raw {
         let hwnd = HWND(hwnd as *mut _);
         let icon = CopyIcon(HICON(icon as *mut _)).unwrap_or_default();
-        icons.push(TrayIcon { hwnd, uid, guid: [0; 16], callback, icon, tip: crate::ui::title_of(hwnd), version: 0, hidden: false });
+        icons.push(TrayIcon {
+            hwnd,
+            uid,
+            guid: [0; 16],
+            callback,
+            icon,
+            tip: crate::ui::title_of(hwnd),
+            version: 0,
+            hidden: false,
+            overflow,
+            key: String::new(),
+            bar: HWND(bar as *mut _),
+            cmd,
+            img: None,
+        });
     }
     *cache = raw;
     true
