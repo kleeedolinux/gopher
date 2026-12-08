@@ -251,12 +251,11 @@ pub fn pin_name(path: &str) -> String {
 
 // ---------- default apps ----------
 
-/// A default-apps category: (title, Gopher app name, its exe, extensions it stands for).
+/// A default-apps category: (title, Gopher app name, extensions it stands for).
 /// The extension lists mirror crates/gopen/src/types.rs.
 pub struct Cat {
     pub title: &'static str,
     pub app: &'static str,
-    pub exe: &'static str,
     pub exts: &'static [&'static str],
 }
 
@@ -264,7 +263,6 @@ pub const CATS: [Cat; 4] = [
     Cat {
         title: "Photos",
         app: "Gopher Photos",
-        exe: "gview.exe",
         exts: &[
             "jpg", "jpeg", "jpe", "jfif", "png", "bmp", "dib", "gif", "tif", "tiff", "ico", "webp", "heic", "heif", "avif", "jxr", "wdp", "hdp", "dds", "hif", "tga", "qoi",
             "ppm", "pgm", "pbm", "pnm", "pam", "hdr", "ff", "svg", "svgz", "jxl", "jp2", "j2k", "j2c", "jpf", "jpx", "psb", "pcx", "dng", "cr2", "cr3", "crw", "nef", "nrw", "arw",
@@ -274,7 +272,6 @@ pub const CATS: [Cat; 4] = [
     Cat {
         title: "Text",
         app: "Gopher Notes",
-        exe: "gnote.exe",
         exts: &[
             "txt", "log", "ini", "cfg", "conf", "md", "markdown", "json", "jsonc", "xml", "yml", "yaml", "toml", "csv", "tsv", "nfo", "diz", "srt", "diff", "patch", "inf",
             "lock", "properties", "env", "gitignore", "editorconfig",
@@ -283,13 +280,12 @@ pub const CATS: [Cat; 4] = [
     Cat {
         title: "Music & video",
         app: "Gopher Player",
-        exe: "gplay.exe",
         exts: &[
             "mp3", "m4a", "aac", "flac", "wav", "wma", "ogg", "oga", "opus", "m4b", "mka", "ac3", "aif", "aiff", "amr", "mp4", "m4v", "mkv", "webm", "avi", "mov", "wmv",
             "mpg", "mpeg", "m2ts", "mts", "3gp", "3g2", "asf", "ogv",
         ],
     },
-    Cat { title: "Image editor", app: "Gopher Paint", exe: "gpaint.exe", exts: &["psd", "gpaint"] },
+    Cat { title: "Image editor", app: "Gopher Paint", exts: &["psd", "gpaint"] },
 ];
 
 /// Value stored in HKCU\Software\Gopher\Assoc\.<ext> for "let Windows decide".
