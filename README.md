@@ -71,7 +71,7 @@ that wakes once a minute.
   <td align="center" width="88"><img src="assets/icons/gshell.svg" width="48"><br><b>gshell</b></td>
   <td>The shell. Taskbar with grouped windows and live thumbnails, pinning and drag to reorder,
   Start menu with program folders and type-to-search, desktop, tray with overflow, notifications
-  and a notification center, the Win-key shortcuts. Steps out of the way of fullscreen apps and
+  and a notification center, task view on Win+Tab, the Win-key shortcuts. Steps out of the way of fullscreen apps and
   holds notifications until you leave the game.</td>
 </tr>
 <tr>
@@ -126,6 +126,12 @@ that wakes once a minute.
   and it skips whatever a password manager marks as private. One switch turns it off.</td>
 </tr>
 <tr>
+  <td align="center"><img src="assets/icons/gcontrol.svg" width="48"><br><b>gcontrol</b></td>
+  <td>Control Center. One searchable place for every setting: Gopher's own (pinned apps, tray,
+  clipboard, updates, default apps) and the system's. It also switches the running shell between
+  Gopher and Explorer in one click, in both directions.</td>
+</tr>
+<tr>
   <td align="center"><img src="assets/icons/gflyout.svg" width="48"><br><b>gflyout</b></td>
   <td>The calendar, Wi-Fi/Ethernet and volume panels of the taskbar. Each is a tiny program
   that runs while it is open and not a second longer.</td>
@@ -137,8 +143,9 @@ that wakes once a minute.
 </tr>
 <tr>
   <td align="center"><img src="assets/icons/gupdate.svg" width="48"><br><b>gupdate</b></td>
-  <td>Updater. Checks the latest release, verifies its checksum, swaps the files and rolls back
-  if anything fails. Never runs while a fullscreen app is in front.</td>
+  <td>Updater. Once a day it checks the latest release, verifies its checksum, swaps the files
+  and rolls back if anything fails. Never runs while a fullscreen app is in front, and only
+  touches a folder the installer created. One switch turns it off.</td>
 </tr>
 </table>
 
@@ -154,6 +161,7 @@ Memory of the release builds, measured on the development machine (Windows 10 LT
 | `gclip` | running, empty history | 5.8 MB | 1.2 MB |
 | `gtask` | Processes tab, about 317 processes | 5 - 8 MB | 3.5 MB |
 | `gflyout` | calendar, network or volume open | 12 MB | 2.2 MB |
+| `gcontrol` | window open | 15.5 MB | 4.4 MB |
 | `gview` | 24 MP JPEG open | 14.3 MB | 5.0 MB |
 | `gnote` | four tabs | 14.5 MB | 3.0 MB |
 | `gpaint` | blank 1280x720 image | 17.9 MB | not measured |
@@ -167,8 +175,6 @@ because the process is gone. Video is the one heavy case: that memory is the sys
 decoder and video renderer. `gsnap`, `gopen` and `gupdate` live for a few seconds and were not
 measured.
 
-Being built right now: `gcontrol`, one place for every setting, with a switch between Gopher
-and Explorer in both directions.
 
 <p align="center"><img src="assets/files-dark.png" alt="gfiles" width="800"></p>
 <p align="center"><img src="assets/paint.png" alt="gpaint" width="800"></p>
@@ -187,18 +193,35 @@ and Explorer in both directions.
   are produced for visible items and dropped afterwards.
 - **Small programs.** The shell is under 700 KB. Most apps are between 300 KB and 1 MB.
 
+## Keys
+
+| Key | What it does |
+|---|---|
+| `Win` | Start menu; type to search |
+| `Win+E` / `Win+R` / `Win+I` | Files / Run / Control Center |
+| `Win+V` | clipboard history |
+| `Win+Tab` | task view |
+| `Win+1..9` | launch or switch to the Nth taskbar button |
+| `Win+D` / `Win+arrows` | show desktop / snap, maximize, minimize |
+| `Win+A` / `Win+X` | notification center / power-user menu |
+| `Win+Shift+S` / `PrintScreen` | screenshot of a region / of the screen |
+| `Ctrl+Shift+Esc` | Task Manager |
+
+These belong to Gopher only when it is your shell.
+
 ## Where it stands
 
 Gopher is young. Read this before you make it your shell.
 
 | | |
 |---|---|
-| Runs as the real shell | Yes, on the development machine. |
+| Runs as the real shell | Yes, on the development machine, every day since 0.1. |
 | Tested by clicking through every menu | No. Most paths were verified by driving the apps with messages and reading screenshots. |
 | In the latest release | Whatever the [releases page](https://github.com/kleeedolinux/gopher/releases) lists. Newer apps on `main` ship with the next tag. |
 | Languages | English and Portuguese (Brazil) in the newer apps; the shell is still English. |
 | Not supported | AVIF images, replacing a default app that Windows already locked to another program, Windows 7/8. |
-| Known rough edges | Classic tray balloons, the clipboard paste and some keyboard shortcuts have had little real-world use. |
+| Known rough edges | Classic tray balloons, the clipboard paste, the shell switch in the Control Center and some keyboard shortcuts have had little real-world use. |
+| Updates | Automatic for installs made by the installer. A hand-unzipped copy never updates itself. |
 
 If something breaks, `Ctrl+Shift+Esc` always gets you a task manager, and Explorer is one
 command away.
