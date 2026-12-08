@@ -16,7 +16,7 @@ from PIL import Image, ImageDraw
 
 BLACK, AMBER, WHITE = "#0E0F11", "#F5A524", "#F4F1EA"
 SIZES = [16, 20, 24, 32, 40, 48, 64, 256]
-APPS = ["gshell", "gfiles", "gview", "gnote", "gtask", "gsnap", "gflyout", "gplay", "gpaint", "gopen", "gcalc", "gupdate", "gclip"]
+APPS = ["gshell", "gfiles", "gview", "gnote", "gtask", "gsnap", "gflyout", "gplay", "gpaint", "gopen", "gcalc", "gupdate", "gclip", "gcontrol"]
 HERE = os.path.dirname(os.path.abspath(__file__))
 
 # ---- primitives -----------------------------------------------------------
@@ -164,6 +164,16 @@ def glyph(app, b=1.0):
             ("line", [(92, 124), (164, 124)], t, BLACK, False),
             ("line", [(92, 160), (140, 160)], t, BLACK, False),
         ]
+    if app == "gcontrol":
+        # sliders: three amber tracks, each with a white knob (black ring keeps the knob readable)
+        w = 20 * (1 + (b - 1) * 0.5)
+        r = 19 * (1 + (b - 1) * 0.4)
+        prims = []
+        for y, kx in ((80, 156), (128, 96), (176, 140)):
+            prims.append(("line", [(58, y), (198, y)], w, AMBER, False))
+            prims.append(("circle", kx, y, r + 9, BLACK))
+            prims.append(("circle", kx, y, r, WHITE))
+        return prims
     raise KeyError(app)
 
 

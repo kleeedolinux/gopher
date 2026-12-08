@@ -314,6 +314,10 @@ unsafe fn cli(arg: &str) -> bool {
             // Winlogon runs the value as a command line: a path with spaces must be quoted.
             let value = if exe.contains(' ') { format!("\"{exe}\"") } else { exe.clone() };
             let ok = !exe.is_empty() && set_shell_value(Some(&value));
+            if ok {
+                // File types for the Gopher apps (per user), as the PowerShell installer does.
+                ui::run_sibling("gopen.exe", "--register");
+            }
             let msg = if ok {
                 format!("Gopher is now the shell for this user:\n{exe}\n\nSign out and back in to use it.\nTo go back: run  gshell.exe --uninstall  (or Ctrl+Shift+Esc > File > Run new task > explorer.exe).")
             } else {
@@ -323,6 +327,7 @@ unsafe fn cli(arg: &str) -> bool {
         }
         "--uninstall" => {
             let ok = set_shell_value(None);
+            ui::run_sibling("gopen.exe", "--unregister"); // give the file types back, too
             gcore::msg_box(None, if ok { "Explorer is the shell again (takes effect at next sign-in)." } else { "Could not remove the Winlogon Shell value." }, "Gopher shell", MB_OK);
         }
         "--exit" => {
@@ -417,7 +422,7 @@ unsafe fn spawn(cmd: &str) {
         let _ = CloseHandle(pi.hProcess);
         let _ = CloseHandle(pi.hThread);
     } else {
-        gcore::open(cmd.trim_matches('"'));
+        ui::open_path(cmd.trim_matches('"')); // a folder opens in Files, not in explorer.exe
     }
 }
 
@@ -524,6 +529,8 @@ unsafe fn run_startup_once() {
         return;
     }
     let _ = std::thread::Builder::new().name("startup".into()).spawn(|| unsafe {
+        // Shell links are COM: a Startup shortcut to a folder is resolved to open it in Files.
+        let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
         run_once(HKEY_LOCAL_MACHINE, KEY_WOW64_64KEY);
         run_once(HKEY_LOCAL_MACHINE, KEY_WOW64_32KEY);
         run_key(HKEY_LOCAL_MACHINE, KEY_WOW64_64KEY, "Run");
@@ -537,7 +544,14 @@ unsafe fn run_startup_once() {
                     let p = e.path();
                     let name = p.file_name().and_then(|x| x.to_str()).unwrap_or("").to_string();
                     if !name.eq_ignore_ascii_case("desktop.ini") && p.is_file() && !startup_disabled("StartupFolder", &name) {
-                        gcore::shell_exec("open", &p.to_string_lossy(), "", &dir);
+                        let path = p.to_string_lossy();
+                        match ui::folder_of(&path) {
+                            // A shortcut to a folder: Files, not explorer.exe.
+                            Some(folder) if ui::has_sibling("gfiles.exe") => ui::open_files(&folder),
+                            _ => {
+                                gcore::shell_exec("open", &path, "", &dir);
+                            }
+                        }
                     }
                 }
             }
@@ -614,6 +628,11 @@ fn main() {
             become_shell(tb, desk);
             start_hook_thread();
             run_startup_once();
+            // The clipboard history (Win+V) lives in its own small process, gclip.exe: start
+            // it unless the user turned it off. It is single-instance and outlives us - a
+            // shell that exits or restarts leaves it running. (The update check follows a
+            // minute later: `taskbar::T_UPDATE`.)
+            ui::start_clipboard();
         } else {
             // Explorer is the shell of this session and has run the startup programs: a
             // gshell that takes over later (below) must not run them a second time.

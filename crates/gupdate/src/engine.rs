@@ -43,6 +43,8 @@ pub enum Fail {
     Install(String),
     Busy,
     Fullscreen,
+    /// No `gopher.installed` marker next to gupdate.exe: a development or hand-copied folder.
+    NotInstalled,
 }
 
 impl Fail {
@@ -58,6 +60,7 @@ impl Fail {
             Fail::Install(_) => 8,
             Fail::Busy => 9,
             Fail::Fullscreen => 11,
+            Fail::NotInstalled => 12,
         }
     }
     /// Sentence for the user (translated).
@@ -72,6 +75,7 @@ impl Fail {
             Fail::Install(_) => "The update could not be installed. Nothing was changed.",
             Fail::Busy => "Another update is already running.",
             Fail::Fullscreen => "A fullscreen app is in use. Try again later.",
+            Fail::NotInstalled => "This copy was not installed by the installer; automatic updates are off",
         })
     }
     /// Technical detail for the console / log line.
@@ -120,6 +124,16 @@ pub enum Stage {
 /// The folder gupdate.exe is in - the only folder the updater ever writes to.
 pub fn install_dir() -> Option<PathBuf> {
     std::env::current_exe().ok()?.parent().map(Path::to_path_buf)
+}
+
+/// The file the installer (install.ps1) writes into the install folder. Without it next to
+/// gupdate.exe nothing is ever replaced: a build folder or a hand-copied set of files must
+/// not be overwritten by a release.
+pub const MARKER: &str = "gopher.installed";
+
+/// Was the suite in `dir` put there by the installer?
+pub fn is_installed(dir: &Path) -> bool {
+    dir.join(MARKER).is_file()
 }
 
 /// Version of the installed suite: version.txt next to the exe (written by an update) wins,
@@ -222,6 +236,11 @@ fn same_path(a: &Path, b: &Path) -> bool {
 
 /// Process ids of the gshell.exe instances started from `dir`.
 pub fn shells_in(dir: &Path) -> Vec<u32> {
+    procs_in(dir, "gshell.exe")
+}
+
+/// Process ids of the running `exe` (file name) instances started from `dir`.
+fn procs_in(dir: &Path, exe: &str) -> Vec<u32> {
     let mut out = Vec::new();
     unsafe {
         let Ok(snap) = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0) else { return out };
@@ -229,7 +248,7 @@ pub fn shells_in(dir: &Path) -> Vec<u32> {
         let mut ok = Process32FirstW(snap, &mut e).is_ok();
         while ok {
             let len = e.szExeFile.iter().position(|&c| c == 0).unwrap_or(e.szExeFile.len());
-            if String::from_utf16_lossy(&e.szExeFile[..len]).eq_ignore_ascii_case("gshell.exe") {
+            if String::from_utf16_lossy(&e.szExeFile[..len]).eq_ignore_ascii_case(exe) {
                 if let Ok(h) = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, e.th32ProcessID) {
                     let mut buf = [0u16; 1024];
                     let mut n = buf.len() as u32;
@@ -362,9 +381,29 @@ pub fn notify(dir: &Path, title: &str, text: &str) {
     }
 }
 
+/// After gclip.exe was replaced: restart the clipboard history that was running from `dir`
+/// (`pids`). The new `gclip.exe --quit` asks the running instance to leave; once it is gone
+/// the new one is started. An instance that does not leave in time is left alone (the new
+/// one would refuse to start next to it anyway): it is replaced at the next sign-in.
+fn restart_clip(dir: &Path, pids: &[u32]) -> bool {
+    let new = dir.join("gclip.exe");
+    if pids.is_empty() || !new.is_file() {
+        return false;
+    }
+    if !spawn_detached(&new, &["--quit"]) || !wait_exit(pids, Duration::from_secs(5)) {
+        return false;
+    }
+    spawn_detached(&new, &[])
+}
+
 /// After gshell.exe was replaced: ask the running shell (`pids`, now running from `old`) to
 /// hand over and start the new one. Both versions must know `--restart`; otherwise the running
 /// shell is left alone and the new one starts at the next sign-in. Returns true on a hand-over.
+///
+/// The contract with gshell (crates/gshell/src/main.rs `cli`, taskbar.rs `RESTART_MSG`):
+/// `gshell.exe --restart` posts the registered message "GopherShellRestart" to the running
+/// shell, which leaves WITHOUT starting explorer, and returns once that process has exited
+/// (at most 10 s). It never starts a shell itself - that is done here.
 fn restart_shell(dir: &Path, pids: &[u32], old: &Path) -> bool {
     let new = dir.join("gshell.exe");
     if pids.is_empty() || !file_contains(old, b"--restart") || !file_contains(&new, b"--restart") {
@@ -407,6 +446,10 @@ pub fn cleanup(dir: &Path) -> usize {
 /// Download, verify and install `rel` into `dir`. Either everything is replaced or nothing.
 /// Ok(true) = the running shell was also handed over to the new version.
 pub fn apply(dir: &Path, rel: &Release, restart: bool, progress: &mut dyn FnMut(Stage, u64, u64)) -> Result<bool, Fail> {
+    // Only a folder the installer made is ever written to (never a build folder).
+    if !is_installed(dir) {
+        return Err(Fail::NotInstalled);
+    }
     single_instance()?;
     let tmp = dir.join(".update");
     let result = apply_in(dir, &tmp, rel, restart, progress);
@@ -463,12 +506,85 @@ fn apply_in(dir: &Path, tmp: &Path, rel: &Release, restart: bool, progress: &mut
         .collect();
 
     // 4. swap (all or nothing)
-    let shells = if restart { shells_in(dir) } else { Vec::new() };
+    // (Who is running is looked up before the swap: afterwards those processes run from
+    // their set-aside "*.old" files.)
+    let (shells, clips) = if restart { (shells_in(dir), procs_in(dir, "gclip.exe")) } else { (Vec::new(), Vec::new()) };
     let replaced = pure::swap_files(&root, dir, &files).map_err(Fail::Install)?;
+    let was_replaced = |name: &str| replaced.iter().find(|(rel, _)| rel.to_string_lossy().eq_ignore_ascii_case(name)).map(|(_, old)| old.clone());
 
-    // 5. hand the shell over to the new version
-    if let Some((_, old)) = replaced.iter().find(|(rel, _)| rel.to_string_lossy().eq_ignore_ascii_case("gshell.exe")) {
-        return Ok(restart_shell(dir, &shells, old));
+    // 5. restart the clipboard history, hand the shell over to the new version
+    if was_replaced("gclip.exe").is_some() {
+        restart_clip(dir, &clips);
+    }
+    if let Some(old) = was_replaced("gshell.exe") {
+        return Ok(restart_shell(dir, &shells, &old));
     }
     Ok(false)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn scratch(name: &str) -> PathBuf {
+        // Never C: - the tests run with TMP on D:, and GUPDATE_TEST_DIR overrides.
+        let base = std::env::var_os("GUPDATE_TEST_DIR").map(PathBuf::from).unwrap_or_else(std::env::temp_dir);
+        let d = base.join(format!("gupdate-test-{}-{name}", std::process::id()));
+        let _ = fs::remove_dir_all(&d);
+        fs::create_dir_all(&d).unwrap();
+        d
+    }
+
+    #[test]
+    fn marker_decides_installed() {
+        let d = scratch("marker");
+        assert!(!is_installed(&d));
+        // A folder of that name is not the installer's file.
+        fs::create_dir(d.join(MARKER)).unwrap();
+        assert!(!is_installed(&d));
+        fs::remove_dir(d.join(MARKER)).unwrap();
+        fs::write(d.join(MARKER), b"installed=2026-01-01T00:00:00\r\nsource=test\r\n").unwrap();
+        assert!(is_installed(&d));
+        let _ = fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn apply_refuses_without_marker() {
+        // Refused before anything is downloaded or written: no network, no ".update" folder.
+        let d = scratch("refuse");
+        fs::write(d.join("gshell.exe"), b"dev build").unwrap();
+        let rel = Release { tag: "v99.0.0".into(), notes: String::new() };
+        let mut calls = 0;
+        let r = apply(&d, &rel, false, &mut |_, _, _| calls += 1);
+        assert_eq!(r, Err(Fail::NotInstalled));
+        assert_eq!(calls, 0);
+        assert!(!d.join(".update").exists());
+        assert_eq!(fs::read(d.join("gshell.exe")).unwrap(), b"dev build");
+        assert_eq!(fs::read_dir(&d).unwrap().count(), 1);
+        let _ = fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn exit_codes_are_distinct() {
+        let all = [
+            Fail::Offline(String::new()),
+            Fail::RateLimited,
+            Fail::NoRelease,
+            Fail::BadAnswer(String::new()),
+            Fail::Checksum(String::new()),
+            Fail::BadPackage(String::new()),
+            Fail::Install(String::new()),
+            Fail::Busy,
+            Fail::Fullscreen,
+            Fail::NotInstalled,
+        ];
+        let mut codes: Vec<i32> = all.iter().map(Fail::code).collect();
+        // 0 = up to date / done, 1 = usage, 10 = update available: never a failure's code.
+        assert!(codes.iter().all(|c| ![0, 1, 10].contains(c)));
+        codes.sort_unstable();
+        codes.dedup();
+        assert_eq!(codes.len(), all.len());
+        assert_eq!(Fail::NotInstalled.code(), 12);
+        assert!(!Fail::NotInstalled.message().is_empty());
+    }
 }

@@ -12,8 +12,19 @@
 //!   gupdate.exe --ui       the update window.
 //!   gupdate.exe --enable | --disable | --status     automatic updates on / off / show.
 //!
+//! Development folders are safe: --auto and --apply refuse with exit code 12 unless the file
+//! `gopher.installed` is next to gupdate.exe. The installer (install.ps1) writes it; a build
+//! folder or a hand-copied set of files does not have it. --check, --status and --ui still
+//! work there (--ui says so and keeps "Update now" disabled).
+//!
+//! Exit codes: 0 done / up to date, 1 usage, 10 update available, 2 offline, 3 rate limited,
+//! 4 no release, 5 unexpected answer, 6 checksum, 7 bad package, 8 install failed, 9 another
+//! update is running, 11 fullscreen app in front, 12 not installed by the installer.
+//!
 //! Releases come from github.com/kleeedolinux/gopher (gopher-windows-x64.zip + .sha256).
-//! Only files in the folder gupdate.exe is in are ever touched.
+//! Only files in the folder gupdate.exe is in are ever touched. After an update the running
+//! shell is handed over to the new gshell.exe (`gshell.exe --restart`) and a clipboard history
+//! (gclip.exe) that was running from that folder is restarted.
 //! Settings: HKCU\Software\Gopher\Update (AutoUpdate, LastCheck, LatestVersion).
 #![windows_subsystem = "windows"]
 
@@ -94,8 +105,11 @@ fn run(args: &[String]) -> i32 {
     let restart = !has(args, "--no-restart");
     let force = has(args, "--force");
 
-    // Every run starts by removing what an earlier update left behind.
-    engine::cleanup(&dir);
+    // Every run starts by removing what an earlier update left behind - only where updates
+    // can have happened: "*.old" files in a build folder are not ours to delete.
+    if engine::is_installed(&dir) {
+        engine::cleanup(&dir);
+    }
 
     if has(args, "--ui") {
         let dark = if has(args, "--dark") { true } else if has(args, "--light") { false } else { gcore::is_dark() };
@@ -114,6 +128,9 @@ fn run(args: &[String]) -> i32 {
     if has(args, "--status") {
         say(&format!("installed: {}", engine::installed_version(&dir)));
         say(&format!("automatic updates: {}", if engine::auto_update() { "on" } else { "off" }));
+        if !engine::is_installed(&dir) {
+            say("not installed by the installer (no gopher.installed here): updates are never applied");
+        }
         match engine::last_check() {
             0 => say("last check: never"),
             t => say(&format!("last check: {} hours ago", engine::now().saturating_sub(t) / 3600)),
@@ -122,10 +139,15 @@ fn run(args: &[String]) -> i32 {
     }
     if has(args, "--help") || has(args, "-h") || has(args, "/?") {
         say("gupdate [--auto [--force]] | --check | --apply [--force] [--no-restart] | --ui | --enable | --disable | --status");
+        say("--auto and --apply only work in a folder made by the installer (the file gopher.installed");
+        say("next to gupdate.exe); elsewhere they change nothing and exit with code 12. --check works anywhere.");
+        say("exit codes: 0 ok / up to date, 10 update available, 12 not installed by the installer, other = error");
         return EXIT_OK;
     }
 
     let installed = engine::installed_version(&dir);
+    // Nothing is ever replaced in a folder the installer did not make (a build folder).
+    let managed = engine::is_installed(&dir);
 
     if has(args, "--check") {
         return match engine::check() {
@@ -146,6 +168,9 @@ fn run(args: &[String]) -> i32 {
 
     let mut quiet = |_: Stage, _: u64, _: u64| {};
     if has(args, "--apply") {
+        if !managed {
+            return fail(&Fail::NotInstalled);
+        }
         let rel = match engine::check() {
             Ok(r) => r,
             Err(e) => return fail(&e),
@@ -167,6 +192,9 @@ fn run(args: &[String]) -> i32 {
     if let Some(other) = args.iter().find(|a| a.starts_with('-') && !matches!(a.as_str(), "--auto" | "--force" | "--no-restart" | "--lang")) {
         say(&format!("error: unknown option {other}"));
         return EXIT_USAGE;
+    }
+    if !managed {
+        return fail(&Fail::NotInstalled); // before any network use; nothing is recorded
     }
     if engine::fullscreen_in_front() {
         return fail(&Fail::Fullscreen); // the next trigger tries again

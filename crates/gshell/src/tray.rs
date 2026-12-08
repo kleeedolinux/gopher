@@ -85,6 +85,19 @@ unsafe fn is_pinned(key: &str) -> bool {
     RegGetValueW(HKEY_CURRENT_USER, gcore::pcw(&k), gcore::pcw(&n), RRF_RT_REG_DWORD, None, Some(&mut v as *mut u32 as *mut _), Some(&mut len)).is_ok() && v != 0
 }
 
+/// The pinned set was changed from outside (the control center): split the icons between the
+/// bar and the overflow panel again. Returns true if any icon moved. Mirrored icons (test
+/// mode) have no key and keep explorer's split.
+pub unsafe fn reload_pinned(icons: &mut [TrayIcon]) -> bool {
+    let mut moved = false;
+    for ic in icons.iter_mut().filter(|ic| !ic.key.is_empty()) {
+        let overflow = !is_pinned(&ic.key);
+        moved |= overflow != ic.overflow;
+        ic.overflow = overflow;
+    }
+    moved
+}
+
 /// Move an icon between the bar and the overflow panel and remember the choice.
 pub unsafe fn set_pinned(ic: &mut TrayIcon, pinned: bool) {
     use gcore::windows::Win32::System::Registry::{RegDeleteKeyValueW, RegSetKeyValueW, HKEY_CURRENT_USER, REG_DWORD};

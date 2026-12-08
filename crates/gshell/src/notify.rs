@@ -132,6 +132,16 @@ pub unsafe fn set_dnd(on: bool) {
     changed();
 }
 
+/// The setting was changed from outside (the control center): read it again.
+pub unsafe fn reload_dnd() {
+    let Some(s) = st() else { return };
+    let on = crate::ui::reg_dword(KEY, DND).is_some_and(|v| v != 0);
+    if on != s.dnd {
+        s.dnd = on;
+        changed();
+    }
+}
+
 fn now() -> u64 {
     let ft = unsafe { GetSystemTimeAsFileTime() };
     ((ft.dwHighDateTime as u64) << 32) | ft.dwLowDateTime as u64

@@ -188,7 +188,7 @@ fn gopher() -> Vec<Row> {
     v.push(Row::header("About"));
     v.push(Row::info("Version", version()).glyph('\u{E946}').keys("about gopher"));
     let dir = install_dir();
-    v.push(Row::button("Install folder", "", "Open folder", Act::OpenPath(dir.clone())).desc(&dir).glyph('\u{E8B7}').keys("about location path"));
+    v.push(Row::button("Install folder", "", "Open folder", Act::OpenPath(dir.clone())).desc(&dir).glyph('\u{E838}').keys("about location path"));
     v.push(Row::link('\u{E774}', "Gopher on GitHub", "", Act::Open(REPO)).desc(REPO).keys("about repository source code website"));
     v
 }

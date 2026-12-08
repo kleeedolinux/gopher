@@ -285,7 +285,7 @@ pub const CATS: [Cat; 4] = [
             "mpg", "mpeg", "m2ts", "mts", "3gp", "3g2", "asf", "ogv",
         ],
     },
-    Cat { title: "Image editor", app: "Gopher Paint", exts: &["psd", "gpaint"] },
+    Cat { title: "Image editor", app: "Gopher Paint", exts: &["psd"] },
 ];
 
 /// Value stored in HKCU\Software\Gopher\Assoc\.<ext> for "let Windows decide".

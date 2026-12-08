@@ -66,11 +66,15 @@ fn is_document(path: &str) -> bool {
     !matches!(ext.as_str(), "lnk" | "url" | "exe" | "com" | "bat" | "cmd" | "msi" | "scr" | "pif" | "cpl" | "msc" | "appref-ms")
 }
 
-/// Open a desktop item: documents with `gopen.exe --open` when it is installed next to us
-/// (it applies the user's Gopher file associations), everything else - folders, shortcuts,
+/// Open a desktop item: folders (and shortcuts to folders) in gfiles - the plain shell
+/// "open" would start explorer.exe -, documents with `gopen.exe --open` when it is installed
+/// next to us (it applies the user's Gopher file associations), everything else - shortcuts,
 /// programs - with the shell.
 fn open_item(path: &str) {
-    if is_document(path) && !std::path::Path::new(path).is_dir() && run_sibling("gopen.exe", &format!("--open \"{path}\"")) {
+    if let Some(dir) = folder_of(path) {
+        return open_files(&dir); // falls back to the shell only when gfiles.exe is missing
+    }
+    if is_document(path) && run_sibling("gopen.exe", &format!("--open \"{path}\"")) {
         return;
     }
     gcore::open(path);

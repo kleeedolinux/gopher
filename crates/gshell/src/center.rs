@@ -24,7 +24,7 @@ const TILE_GAP: i32 = 4;
 const COLS: i32 = 4;
 
 /// (glyph, label). Index 0 is the Do Not Disturb toggle; the others open something.
-const TILES: [(&str, &str); 9] = [
+const TILES: [(&str, &str); 10] = [
     ("\u{E708}", "Do not disturb"),
     ("\u{E774}", "Network"),
     ("\u{E767}", "Volume"),
@@ -34,6 +34,7 @@ const TILES: [(&str, &str); 9] = [
     ("\u{E7F4}", "Project"),
     ("\u{E702}", "Bluetooth"),
     ("\u{E709}", "Airplane"),
+    ("\u{E77F}", "Clipboard"),
 ];
 
 #[derive(PartialEq, Clone, Copy)]
@@ -335,7 +336,7 @@ unsafe fn click_tile(i: usize) {
             }
         }
         3 => open("ms-settings:nightlight"),
-        4 => open("ms-settings:"),
+        4 => open_settings("", "ms-settings:"),
         5 => {
             if !run_sibling("gsnap.exe", "region") {
                 open("ms-screenclip:");
@@ -344,6 +345,7 @@ unsafe fn click_tile(i: usize) {
         6 => open("displayswitch.exe"),
         7 => open("ms-settings:bluetooth"),
         8 => open("ms-settings:network-airplanemode"),
+        9 => open_clipboard(), // the history popup of gclip.exe (nothing when it is not installed)
         _ => {}
     }
 }

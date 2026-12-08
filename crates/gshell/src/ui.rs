@@ -15,13 +15,19 @@ pub const FG_DIM: COLORREF = gcore::rgb(170, 170, 170);
 
 /// Show a popup menu; returns the chosen id (0 = cancelled). Items with text "-" are separators.
 pub unsafe fn popup(owner: HWND, items: &[(u32, &str)], x: i32, y: i32, flags: TRACK_POPUP_MENU_FLAGS) -> u32 {
+    let plain: Vec<(u32, &str, bool)> = items.iter().map(|(id, s)| (*id, *s, false)).collect();
+    popup_checked(owner, &plain, x, y, flags)
+}
+
+/// `popup` with a check mark in front of the items whose third field is true.
+pub unsafe fn popup_checked(owner: HWND, items: &[(u32, &str, bool)], x: i32, y: i32, flags: TRACK_POPUP_MENU_FLAGS) -> u32 {
     let Ok(m) = CreatePopupMenu() else { return 0 };
-    for (id, s) in items {
+    for (id, s, checked) in items {
         if *s == "-" {
             let _ = AppendMenuW(m, MF_SEPARATOR, 0, PCWSTR::null());
         } else {
             let t = w(s);
-            let _ = AppendMenuW(m, MF_STRING, *id as usize, pcw(&t));
+            let _ = AppendMenuW(m, if *checked { MF_STRING | MF_CHECKED } else { MF_STRING }, *id as usize, pcw(&t));
         }
     }
     let _ = SetForegroundWindow(owner);
@@ -430,6 +436,128 @@ pub fn open_files(path: &str) {
     }
 }
 
+/// Is `path` a full path ("C:\..." or "\\server\share\...") of an existing folder?
+fn is_folder(path: &str) -> bool {
+    let p = std::path::Path::new(path);
+    p.is_absolute() && p.is_dir()
+}
+
+/// The folder `path` stands for: the path itself when it is a folder, the target of a
+/// shortcut (.lnk) that points at one. None for everything else.
+pub fn folder_of(path: &str) -> Option<String> {
+    let p = path.trim().trim_matches('"');
+    if is_folder(p) {
+        return Some(p.to_string());
+    }
+    if p.len() > 4 && p.get(p.len() - 4..).is_some_and(|e| e.eq_ignore_ascii_case(".lnk")) {
+        // Needs COM on this thread; without it the shortcut simply is not resolved.
+        let (target, _, _) = unsafe { lnk_info(p) }?;
+        if is_folder(&target) {
+            return Some(target);
+        }
+    }
+    None
+}
+
+/// Open a file, program, shortcut or URL the way the shell does - except folders (and
+/// shortcuts to folders): those open in gfiles when it is installed next to us. The plain
+/// shell "open" of a folder starts explorer.exe, which the Gopher shell replaces.
+pub fn open_path(path: &str) -> bool {
+    if let Some(dir) = folder_of(path) {
+        if std::path::Path::new(&gcore::sibling("gfiles.exe")).exists() {
+            open_files(&dir);
+            return true;
+        }
+    }
+    gcore::open(path)
+}
+
+/// A DWORD value under HKEY_CURRENT_USER (None when it does not exist).
+pub fn reg_dword(key: &str, name: &str) -> Option<u32> {
+    use gcore::windows::Win32::System::Registry::{RegGetValueW, HKEY_CURRENT_USER, RRF_RT_REG_DWORD};
+    let (k, n) = (w(key), w(name));
+    let (mut v, mut len) = (0u32, 4u32);
+    unsafe { RegGetValueW(HKEY_CURRENT_USER, pcw(&k), pcw(&n), RRF_RT_REG_DWORD, None, Some(&mut v as *mut u32 as *mut _), Some(&mut len)).is_ok() }.then_some(v)
+}
+
+/// Settings: the Gopher control center when it is installed next to us (`page` = one of its
+/// page names, "" = its start page), else the Windows Settings page `fallback`.
+pub fn open_settings(page: &str, fallback: &str) {
+    if !run_sibling("gcontrol.exe", page) {
+        gcore::open(fallback);
+    }
+}
+
+// ---------- clipboard history (gclip.exe) and updates (gupdate.exe) ----------
+
+pub fn has_sibling(exe: &str) -> bool {
+    std::path::Path::new(&gcore::sibling(exe)).exists()
+}
+
+/// Is the clipboard history turned on (HKCU\Software\Gopher\Clipboard\Enabled; default on)?
+pub fn clipboard_enabled() -> bool {
+    reg_dword("Software\\Gopher\\Clipboard", "Enabled") != Some(0)
+}
+
+/// Start the clipboard history in the background unless the user turned it off. gclip is
+/// single-instance: starting it while it runs does nothing.
+pub fn start_clipboard() {
+    if clipboard_enabled() {
+        run_sibling("gclip.exe", "");
+    }
+}
+
+/// Turn the clipboard history on or off (`gclip.exe --on` / `--off`: it writes the setting
+/// and tells its running instance). Turning it on also starts the background instance, once
+/// the setting is written (an instance started before that would read "off").
+pub fn set_clipboard(on: bool) {
+    let exe = gcore::sibling("gclip.exe");
+    if !std::path::Path::new(&exe).exists() {
+        return;
+    }
+    let mut child = std::process::Command::new(&exe);
+    child.arg(if on { "--on" } else { "--off" });
+    if !on {
+        let _ = child.spawn();
+        return;
+    }
+    // Off the UI thread: wait (a moment at most) for the setting, then start the instance.
+    let _ = std::thread::Builder::new().name("gclip-on".into()).spawn(move || {
+        if let Ok(mut c) = child.spawn() {
+            for _ in 0..30 {
+                if !matches!(c.try_wait(), Ok(None)) {
+                    break;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(100));
+            }
+        }
+        run_sibling("gclip.exe", "");
+    });
+}
+
+/// Show the clipboard history popup (`gclip.exe --open`). When the background instance is
+/// not running yet it is started instead, so the next request finds it.
+pub fn open_clipboard() {
+    let class = w("GopherClip");
+    let running = unsafe { FindWindowExW(Some(HWND_MESSAGE), None, pcw(&class), PCWSTR::null()) }.is_ok_and(|h| !h.is_invalid());
+    if running {
+        run_sibling("gclip.exe", "--open");
+    } else {
+        start_clipboard();
+    }
+}
+
+/// The update window (`gupdate.exe --ui`).
+pub fn check_updates() {
+    run_sibling("gupdate.exe", "--ui");
+}
+
+/// The background update check (`gupdate.exe --auto`): it limits itself to one check a day
+/// and exits. No window.
+pub fn auto_update() {
+    run_sibling("gupdate.exe", "--auto");
+}
+
 pub fn open_terminal() {
     let home = std::env::var("USERPROFILE").unwrap_or_default();
     if !gcore::shell_exec("open", "wt.exe", "", &home) && !gcore::shell_exec("open", "powershell.exe", "", &home) {
@@ -467,6 +595,7 @@ pub unsafe fn winx_menu(owner: HWND, x: i32, y: i32) {
         (12, "Settings"),
         (13, "Files"),
         (14, "Run"),
+        (22, "Check for updates"),
         (0, "-"),
         (15, "Lock"),
         (16, "Sign out"),
@@ -477,6 +606,9 @@ pub unsafe fn winx_menu(owner: HWND, x: i32, y: i32) {
         (20, "Desktop"),
         (21, "Exit Gopher shell"),
     ];
+    // "Check for updates" only when the updater is installed next to us.
+    let updater = has_sibling("gupdate.exe");
+    let items: Vec<(u32, &str)> = items.into_iter().filter(|(id, _)| *id != 22 || updater).collect();
     let id = popup(owner, &items, x, y, TPM_BOTTOMALIGN);
     let run = |f: &str, a: &str| {
         gcore::shell_exec("open", f, a, "");
@@ -497,7 +629,8 @@ pub unsafe fn winx_menu(owner: HWND, x: i32, y: i32) {
             }
         }
         11 => task_manager(),
-        12 => run("ms-settings:", ""),
+        12 => open_settings("", "ms-settings:"),
+        22 => check_updates(),
         13 => open_files(&std::env::var("USERPROFILE").unwrap_or_else(|_| "C:\\".into())),
         14 => run_dialog(),
         15..=19 => power_action(id - 14),
@@ -527,5 +660,33 @@ pub unsafe fn power_action(which: u32) {
             gcore::shell_exec("open", "shutdown.exe", "/s /t 0", "");
         }
         _ => {}
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// What goes to gfiles instead of the shell: full paths of existing folders only.
+    #[test]
+    fn folders_are_recognised() {
+        let dir = std::env::temp_dir().join(format!("gshell-test-{}-folder", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("sub.txt")).unwrap();
+        std::fs::write(dir.join("file.txt"), b"x").unwrap();
+        let s = |p: std::path::PathBuf| p.to_string_lossy().into_owned();
+
+        assert_eq!(folder_of(&s(dir.clone())), Some(s(dir.clone())));
+        // Quoted, as it comes out of a command line; a folder whose name looks like a file.
+        assert_eq!(folder_of(&format!("\"{}\"", s(dir.clone()))), Some(s(dir.clone())));
+        assert_eq!(folder_of(&s(dir.join("sub.txt"))), Some(s(dir.join("sub.txt"))));
+        // Files, missing paths, commands, relative names and URLs stay with the shell.
+        assert_eq!(folder_of(&s(dir.join("file.txt"))), None);
+        assert_eq!(folder_of(&s(dir.join("missing"))), None);
+        assert_eq!(folder_of(&s(dir.join("missing.lnk"))), None);
+        for other in ["", ".", "..", "notepad", "cmd.exe", "ms-settings:", "https://example.com", "shell:startup", ".lnk"] {
+            assert_eq!(folder_of(other), None, "{other:?}");
+        }
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

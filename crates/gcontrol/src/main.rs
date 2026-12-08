@@ -10,7 +10,8 @@
 //!
 //! Hidden (tests): --dry-run <log> turns every change into a line in <log>; --as-explorer draws
 //! and acts as if Explorer were the shell (implies dry-run); --theme dark|light; --lang en|pt;
-//! --noactivate; --size WxH; --search <text>; --scroll <px>; --focus <n>; --helper-do switch|open|hide.
+//! --noactivate; --size WxH; --search <text>; --scroll <px>; --focus <n>; --helper-do switch|open|hide;
+//! --do <n> [--opt <k>] activates the n-th focusable row (dry-run only).
 #![windows_subsystem = "windows"]
 
 mod actions;
@@ -32,7 +33,7 @@ use gcore::windows::Win32::UI::WindowsAndMessaging::*;
 use gcore::{pcw, w};
 
 /// Hand the page over to the window of the instance that is already running.
-unsafe fn activate_running(page: &str) -> bool {
+unsafe fn activate_running(page: &str, quiet: bool) -> bool {
     let c = w(ui::CLASS);
     let Ok(h) = FindWindowW(pcw(&c), gcore::windows::core::PCWSTR::null()) else { return false };
     if h.is_invalid() {
@@ -43,10 +44,10 @@ unsafe fn activate_running(page: &str) -> bool {
     GetWindowThreadProcessId(h, Some(&mut pid));
     let _ = AllowSetForegroundWindow(pid);
     let mut data = w(page);
-    let cds = COPYDATASTRUCT { dwData: ui::COPY_PAGE, cbData: (data.len() * 2) as u32, lpData: data.as_mut_ptr() as *mut _ };
+    let cds = COPYDATASTRUCT { dwData: if quiet { ui::COPY_PAGE_QUIET } else { ui::COPY_PAGE }, cbData: (data.len() * 2) as u32, lpData: data.as_mut_ptr() as *mut _ };
     let mut r = 0usize;
     SendMessageTimeoutW(h, WM_COPYDATA, WPARAM(0), LPARAM(&cds as *const _ as isize), SMTO_ABORTIFHUNG, 2000, Some(&mut r));
-    if page.is_empty() {
+    if page.is_empty() && !quiet {
         if IsIconic(h).as_bool() {
             let _ = ShowWindow(h, SW_RESTORE);
         }
@@ -91,6 +92,8 @@ fn main() {
             "--scroll" => o.scroll = args.next().and_then(|v| v.parse().ok()).unwrap_or(0),
             "--focus" => o.focus = args.next().and_then(|v| v.parse().ok()),
             "--helper-do" => helper_do = args.next(),
+            "--do" => o.do_row = args.next().and_then(|v| v.parse().ok()),
+            "--opt" => o.opt = args.next().and_then(|v| v.parse().ok()).unwrap_or(0),
             _ if !a.starts_with("--") && page_arg.is_empty() => page_arg = a,
             _ => {}
         }
@@ -114,7 +117,7 @@ fn main() {
         if !fx::dry() {
             let m = w("Local\\GopherControlCenter");
             let _mutex = CreateMutexW(None, true, pcw(&m));
-            if GetLastError() == ERROR_ALREADY_EXISTS && activate_running(&page_arg) {
+            if GetLastError() == ERROR_ALREADY_EXISTS && activate_running(&page_arg, o.noactivate) {
                 return;
             }
         }

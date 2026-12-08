@@ -34,11 +34,14 @@ $repo       = 'kleeedolinux/gopher'
 $winlogon   = 'HKCU:\Software\Microsoft\Windows NT\CurrentVersion\Winlogon'
 $menu       = Join-Path $env:APPDATA 'Microsoft\Windows\Start Menu\Programs\Gopher'
 $defaultDir = Join-Path $env:LOCALAPPDATA 'Gopher'
-# User-facing apps only (gopen, gflyout and gshell get no Start menu entry).
+# User-facing apps only (gshell, gopen, gflyout, gclip and gupdate get no Start menu entry).
 $apps       = [ordered]@{
     gfiles = 'Files'; gview = 'Photos'; gnote = 'Notes'; gpaint = 'Paint'
     gplay  = 'Player'; gtask = 'Task Manager'; gsnap = 'Screenshot'; gcalc = 'Calculator'
+    gcontrol = 'Control Center'
 }
+# Written into the install folder: gupdate.exe only ever updates a folder that has it.
+$marker     = 'gopher.installed'
 
 function Say($text) { Write-Host "gopher: $text" }
 
@@ -132,6 +135,13 @@ function Stop-Gopher {
         if (Test-Path $exe) { & $exe --exit | Out-Null; Start-Sleep -Seconds 2 }
         $running | Where-Object { -not $_.HasExited } | Stop-Process -Force -ErrorAction SilentlyContinue
     }
+    # The clipboard history keeps running without the shell and would lock its file.
+    $clip = Join-Path $Dir 'gclip.exe'
+    $running = Get-Process gclip -ErrorAction SilentlyContinue | Where-Object { $_.Path -eq $clip }
+    if ($running) {
+        if (Test-Path $clip) { & $clip --quit | Out-Null; Start-Sleep -Seconds 1 }
+        $running | Where-Object { -not $_.HasExited } | Stop-Process -Force -ErrorAction SilentlyContinue
+    }
 }
 
 # File associations (per user, HKCU only) are owned by gopen.exe; piping makes PowerShell wait for it.
@@ -198,6 +208,11 @@ try {
     Stop-Gopher
     New-Item -ItemType Directory -Force $Dir | Out-Null
     Copy-Item (Join-Path $stage '*') $Dir -Recurse -Force
+    # Mark the folder as made by the installer (when and from what): without this file
+    # gupdate.exe refuses to replace anything. Uninstall removes it with the folder.
+    $source = if ($Zip) { $archive } else { "$base/gopher-windows-x64.zip" }
+    $stamp  = (Get-Date).ToUniversalTime().ToString('yyyy-MM-ddTHH:mm:ssZ')
+    Set-Content -Path (Join-Path $Dir $marker) -Value @("installed=$stamp", "source=$source") -Encoding ASCII
 } finally {
     Remove-Item $tmp -Recurse -Force -ErrorAction SilentlyContinue
 }

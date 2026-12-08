@@ -352,7 +352,11 @@ fn launch_row(s: &mut Sm, i: usize, admin: bool) {
     }
     let path = item.path.clone();
     hide();
-    gcore::shell_exec(if admin { "runas" } else { "open" }, &path, "", "");
+    if admin {
+        gcore::shell_exec("runas", &path, "", "");
+    } else {
+        open_path(&path); // a shortcut to a folder opens in Files, not in explorer.exe
+    }
 }
 
 fn home() -> String {
@@ -366,9 +370,7 @@ unsafe fn launch_tile(i: usize) {
         "Files" => open_files(&home()),
         "Photos" => photos(),
         "Terminal" => open_terminal(),
-        "Settings" => {
-            gcore::open("ms-settings:");
-        }
+        "Settings" => open_settings("", "ms-settings:"), // gcontrol.exe next to us, else Windows Settings
         "Task Manager" => task_manager(),
         "Control Panel" => {
             gcore::open("control.exe");
@@ -404,7 +406,7 @@ unsafe fn rail_click(s: &mut Sm, i: usize) {
         }
         1 => {
             hide();
-            gcore::open("ms-settings:");
+            open_settings("", "ms-settings:");
         }
         2 => {
             hide();
@@ -641,7 +643,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                             // Nothing matched: treat the text as a command / path / URL.
                             let q = s.query.clone();
                             hide();
-                            gcore::open(&q);
+                            open_path(&q); // a typed folder opens in Files
                         }
                         None => {}
                     }

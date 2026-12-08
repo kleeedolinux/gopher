@@ -90,6 +90,12 @@ const T_LEAVE: usize = 6;
 const T_ANIM: usize = 7;
 /// Short-lived: the Run dialog did not exist yet when it was to be raised; look again.
 const T_RUNFRONT: usize = 8;
+/// One-shot, shell mode only: 60 s after the start, run the background update check.
+const T_UPDATE: usize = 9;
+/// Registered message the control center (gcontrol.exe) sends after it changed one of our
+/// registry-backed settings. wParam: 1 = pinned apps, 2 = do not disturb, 3 = tray icons;
+/// anything else = all of them.
+pub const SETTINGS_MSG: &str = "GopherSettingsChanged";
 
 // Shell hook codes (wParam of the registered "SHELLHOOK" message, high bit masked off).
 const HSHELL_WINDOWCREATED: u32 = 1;
@@ -217,6 +223,10 @@ pub struct Tb {
     centermsg: u32,
     restartmsg: u32,
     taskviewmsg: u32,
+    settingsmsg: u32,
+    /// The background update check came due while a fullscreen application was in front:
+    /// it runs when that application leaves the foreground.
+    update_due: bool,
     /// Remaining attempts of T_RUNFRONT.
     run_tries: u32,
     min_all: Vec<HWND>,
@@ -686,7 +696,7 @@ unsafe fn unpin(s: &mut Tb, i: usize) {
 unsafe fn new_instance(s: &Tb, i: usize) {
     if let Some(path) = s.groups.get(i).map(|g| s.launch_path(g)) {
         if path.contains('\\') {
-            gcore::open(&path);
+            open_path(&path); // a pinned folder (shortcut) opens in Files
         }
     }
 }
@@ -867,12 +877,36 @@ unsafe fn check_fullscreen(s: &mut Tb) {
         let _ = KillTimer(Some(s.hwnd), T_ANIM);
         s.anim_on.set(false);
         thumbs::hide();
-    } else if s.shell_mode && tray::prune(&mut s.tray) {
-        // Catch up on what the stopped timer would have done.
-        overflow::sync();
-        repaint(s);
+    } else {
+        if s.shell_mode && tray::prune(&mut s.tray) {
+            // Catch up on what the stopped timer would have done.
+            overflow::sync();
+            repaint(s);
+        }
+        if std::mem::take(&mut s.update_due) {
+            auto_update(); // came due behind the fullscreen application
+        }
     }
     update_timers(s);
+}
+
+/// The control center changed settings of ours in the registry: read them again.
+/// `what`: 1 = pinned apps, 2 = do not disturb, 3 = tray icons, anything else = everything.
+unsafe fn reload_settings(s: &mut Tb, what: usize) {
+    if !matches!(what, 2 | 3) {
+        // HKCU\Software\Gopher\Taskbar. Running windows keep their buttons; only the pinned
+        // part of the bar is rebuilt.
+        load_pins(s);
+        rebuild_groups(s);
+    }
+    if !matches!(what, 1 | 2) && tray::reload_pinned(&mut s.tray) {
+        overflow::sync(); // HKCU\Software\Gopher\Tray
+        update_timers(s);
+    }
+    if !matches!(what, 1 | 3) {
+        notify::reload_dnd(); // HKCU\Software\Gopher\Shell
+    }
+    repaint(s);
 }
 
 /// Start/stop the periodic timers so that none runs when it has nothing to do.
@@ -1065,7 +1099,7 @@ unsafe fn task_menu(s: &mut Tb, i: usize) {
         }),
         3 => wins.iter().for_each(|w| close_window(*w)),
         10 if launch.contains('\\') => {
-            gcore::open(&launch); // new instance
+            open_path(&launch); // new instance
         }
         20 => {
             if let Some(p) = pin {
@@ -1082,24 +1116,30 @@ unsafe fn bar_menu(s: &mut Tb) {
     let _ = GetCursorPos(&mut p);
     let mut wr = RECT::default();
     let _ = GetWindowRect(s.hwnd, &mut wr);
-    let items = [
-        (5, "Cascade windows"),
-        (6, "Show windows stacked"),
-        (7, "Show windows side by side"),
-        (2, "Show the desktop"),
-        (0, "-"),
-        (1, "Task Manager"),
-        (0, "-"),
-        (8, "Adjust date/time"),
-        (3, "Taskbar settings"),
-        (4, "Exit Gopher shell"),
+    let clip_on = clipboard_enabled();
+    let mut items = vec![
+        (5, "Cascade windows", false),
+        (6, "Show windows stacked", false),
+        (7, "Show windows side by side", false),
+        (2, "Show the desktop", false),
+        (0, "-", false),
+        (1, "Task Manager", false),
+        (0, "-", false),
     ];
-    match popup(s.hwnd, &items, p.x, wr.top, TPM_BOTTOMALIGN) {
+    // Only what is installed next to us.
+    if has_sibling("gclip.exe") {
+        items.push((9, "Clipboard history", clip_on));
+    }
+    if has_sibling("gupdate.exe") {
+        items.push((10, "Check for updates", false));
+    }
+    items.extend([(8, "Adjust date/time", false), (3, "Taskbar settings", false), (4, "Exit Gopher shell", false)]);
+    match popup_checked(s.hwnd, &items, p.x, wr.top, TPM_BOTTOMALIGN) {
         1 => task_manager(),
         2 => toggle_desktop(),
-        3 => {
-            gcore::open("ms-settings:taskbar");
-        }
+        3 => open_settings("gopher", "ms-settings:taskbar"),
+        9 => set_clipboard(!clip_on),
+        10 => check_updates(),
         4 => crate::exit_shell(true),
         5 => {
             CascadeWindows(None, CASCADE_WINDOWS_HOW(0), None, None);
@@ -1167,9 +1207,7 @@ unsafe fn on_hotkey(s: &mut Tb, id: i32) {
         HK_FILES => open_files(&std::env::var("USERPROFILE").unwrap_or_else(|_| "C:\\".into())),
         HK_RUN => run_dialog(),
         HK_DESK | HK_MIN => toggle_desktop(),
-        HK_SETTINGS => {
-            gcore::open("ms-settings:");
-        }
+        HK_SETTINGS => open_settings("", "ms-settings:"),
         HK_CENTER => center::toggle(),
         HK_TASKVIEW => taskview::toggle(false),
         HK_SEARCH => {
@@ -1528,6 +1566,10 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
         taskview::toggle(wp.0 == 1);
         return LRESULT(0);
     }
+    if msg == s.settingsmsg && msg != 0 {
+        reload_settings(s, wp.0);
+        return LRESULT(0);
+    }
     let (x, y) = (gcore::lo(lp.0), gcore::hi(lp.0));
     match msg {
         WM_PAINT => {
@@ -1588,6 +1630,15 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                     s.run_tries = s.run_tries.saturating_sub(1);
                     if run_dialog_front() || s.run_tries == 0 {
                         let _ = KillTimer(Some(hwnd), T_RUNFRONT);
+                    }
+                }
+                T_UPDATE => {
+                    // One shot. gupdate limits itself to one check a day and exits.
+                    let _ = KillTimer(Some(hwnd), T_UPDATE);
+                    if s.fullscreen {
+                        s.update_due = true; // never over a game: when it leaves the foreground
+                    } else {
+                        auto_update();
                     }
                 }
                 T_LEAVE => {
@@ -2002,7 +2053,7 @@ pub unsafe fn create(shell_mode: bool) -> HWND {
     let hwnd = gcore::create_window(class, TITLE, WS_POPUP | WS_CLIPCHILDREN, WS_EX_TOOLWINDOW | WS_EX_TOPMOST | WS_EX_NOACTIVATE, rect(0, 0, 100, 40), None);
 
     let tip = make_tooltip(hwnd);
-    let (hook, exit, cmsg, rmsg, tvmsg) = (w("SHELLHOOK"), w(EXIT_MSG), w(CENTER_MSG), w(RESTART_MSG), w(TASKVIEW_MSG));
+    let (hook, exit, cmsg, rmsg, tvmsg, smsg) = (w("SHELLHOOK"), w(EXIT_MSG), w(CENTER_MSG), w(RESTART_MSG), w(TASKVIEW_MSG), w(SETTINGS_MSG));
     *std::ptr::addr_of_mut!(TB) = Some(Tb {
         hwnd,
         shell_mode,
@@ -2036,6 +2087,8 @@ pub unsafe fn create(shell_mode: bool) -> HWND {
         centermsg: RegisterWindowMessageW(pcw(&cmsg)),
         restartmsg: RegisterWindowMessageW(pcw(&rmsg)),
         taskviewmsg: RegisterWindowMessageW(pcw(&tvmsg)),
+        settingsmsg: RegisterWindowMessageW(pcw(&smsg)),
+        update_due: false,
         run_tries: 0,
         min_all: Vec::new(),
         tracking: false,
@@ -2092,6 +2145,11 @@ pub unsafe fn create(shell_mode: bool) -> HWND {
         let _ = RegisterHotKey(Some(hwnd), HK_SNAP_FULL, MOD_NOREPEAT, VK_SNAPSHOT.0 as u32);
         let _ = RegisterHotKey(Some(hwnd), HK_SNAP_WINDOW, MOD_ALT | MOD_NOREPEAT, VK_SNAPSHOT.0 as u32);
         let _ = RegisterHotKey(Some(hwnd), HK_SNAP_REGION, MOD_WIN | MOD_SHIFT | MOD_NOREPEAT, b'S' as u32);
+        // The background update check, once, a minute after the start (when the updater is
+        // installed next to us).
+        if has_sibling("gupdate.exe") {
+            SetTimer(Some(hwnd), T_UPDATE, 60_000, None);
+        }
     }
     hwnd
 }

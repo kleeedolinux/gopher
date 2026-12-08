@@ -48,6 +48,7 @@ pub fn tr(s: &'static str) -> &'static str {
         "The update could not be installed. Nothing was changed." => "Não foi possível instalar a atualização. Nada foi alterado.",
         "Another update is already running." => "Outra atualização já está em andamento.",
         "A fullscreen app is in use. Try again later." => "Um aplicativo em tela cheia está em uso. Tente novamente mais tarde.",
+        "This copy was not installed by the installer; automatic updates are off" => "Cópia não instalada pelo instalador; atualizações automáticas desativadas",
         _ => s,
     }
 }

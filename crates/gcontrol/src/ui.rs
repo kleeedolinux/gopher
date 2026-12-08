@@ -19,6 +19,8 @@ use crate::pages::{self, PAGES};
 pub const CLASS: &str = "GopherControl";
 /// WM_COPYDATA id of "show this page" sent by a second instance (UTF-16 page name).
 pub const COPY_PAGE: usize = 0x4743_5031;
+/// Same, without bringing the window to the front (tests).
+pub const COPY_PAGE_QUIET: usize = 0x4743_5032;
 /// Posted to ourselves: re-read the system state (never done inside another handler).
 const WM_REFRESH: u32 = WM_APP + 2;
 const WM_MOUSELEAVE: u32 = 0x02A3;
@@ -34,6 +36,9 @@ pub struct Opts {
     pub scroll: i32,
     /// Give the keyboard focus to the n-th focusable row (screenshots of the focus ring).
     pub focus: Option<usize>,
+    /// Dry-run only: activate the n-th focusable row right after start (option / button `opt`).
+    pub do_row: Option<usize>,
+    pub opt: usize,
 }
 
 struct Pal {
@@ -481,6 +486,14 @@ impl App {
         // `perform` may run a modal loop (message box, file chooser): it gets nothing of ours.
         let after = actions::perform(Some(self.hwnd), &act);
         self.after(after);
+        // A moved pin keeps the focus, so it can be moved again with the next key press.
+        if let Act::PinMove(_, up) = act {
+            if let Some(n) = self.step(self.sel, if up { -1 } else { 1 }).filter(|&n| self.rows[n].kind == Kind::Entry) {
+                self.sel = n;
+                self.ensure_visible(n);
+                self.invalidate();
+            }
+        }
     }
 
     /// Show the options of a Choice row as a popup menu under its box.
@@ -1262,14 +1275,16 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
         }
         WM_COPYDATA => {
             if let Some(cds) = (lp.0 as *const COPYDATASTRUCT).as_ref() {
-                if cds.dwData == COPY_PAGE && !cds.lpData.is_null() && cds.cbData >= 2 && cds.cbData < 512 {
+                if (cds.dwData == COPY_PAGE || cds.dwData == COPY_PAGE_QUIET) && !cds.lpData.is_null() && cds.cbData >= 2 && cds.cbData < 512 {
                     let sl = std::slice::from_raw_parts(cds.lpData as *const u16, cds.cbData as usize / 2);
                     let name = gcore::from_w(sl);
                     a.show_page_by_name(&name);
-                    if IsIconic(hwnd).as_bool() {
-                        let _ = ShowWindow(hwnd, SW_RESTORE);
+                    if cds.dwData == COPY_PAGE {
+                        if IsIconic(hwnd).as_bool() {
+                            let _ = ShowWindow(hwnd, SW_RESTORE);
+                        }
+                        let _ = SetForegroundWindow(hwnd);
                     }
-                    let _ = SetForegroundWindow(hwnd);
                     return LRESULT(1);
                 }
             }
@@ -1344,6 +1359,22 @@ pub fn run(o: Opts) {
                 a.kbd = true;
                 a.ensure_visible(i);
             }
+        }
+        if let (Some(n), true) = (o.do_row, crate::fx::dry()) {
+            if let Some(row) = a.rows.iter().filter(|r| r.focusable()).nth(n).cloned() {
+                let act = match row.kind {
+                    Kind::Choice => row.options.get(o.opt).map(|x| x.1.clone()),
+                    Kind::Entry => row.btns.get(o.opt).filter(|b| b.2).map(|b| b.1.clone()),
+                    Kind::Slider => Some(Act::Volume(o.opt as i32)),
+                    _ => Some(row.act.clone()),
+                };
+                crate::fx::log(&format!("-- row {n} \"{}\" -> {act:?}", row.title));
+                if let Some(act) = act {
+                    let after = actions::perform(Some(hwnd), &act);
+                    a.after(after);
+                }
+            }
+            return; // a test run: nothing is shown
         }
         let _ = ShowWindow(hwnd, if o.noactivate { SW_SHOWNOACTIVATE } else { SW_SHOW });
         let _ = UpdateWindow(hwnd);

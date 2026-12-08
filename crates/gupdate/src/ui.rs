@@ -53,6 +53,9 @@ struct Ui {
     dir: PathBuf,
     dark: bool,
     restart: bool,
+    /// The folder was made by the installer (`gopher.installed` exists). Otherwise the
+    /// window only informs: "Update now" stays disabled.
+    managed: bool,
     c: Colors,
     installed: String,
     release: Option<Release>,
@@ -130,7 +133,7 @@ fn start_check(hwnd: HWND) {
 
 fn start_apply(hwnd: HWND, s: &mut Ui) {
     let Some(rel) = s.release.clone() else { return };
-    if s.phase != Phase::Available && s.phase != Phase::Failed {
+    if !s.managed || (s.phase != Phase::Available && s.phase != Phase::Failed) {
         return;
     }
     s.phase = Phase::Working;
@@ -156,7 +159,7 @@ fn start_apply(hwnd: HWND, s: &mut Ui) {
 }
 
 fn can_update(s: &Ui) -> bool {
-    s.release.is_some() && matches!(s.phase, Phase::Available | Phase::Failed) && s.release.as_ref().is_some_and(|r| pure::is_newer(&r.tag, &s.installed))
+    s.managed && s.release.is_some() && matches!(s.phase, Phase::Available | Phase::Failed) && s.release.as_ref().is_some_and(|r| pure::is_newer(&r.tag, &s.installed))
 }
 
 fn hit(hwnd: HWND, s: &Ui, x: i32, y: i32) -> usize {
@@ -341,7 +344,8 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                 Ok(rel) => {
                     let newer = pure::is_newer(&rel.tag, &s.installed);
                     s.phase = if newer { Phase::Available } else { Phase::UpToDate };
-                    s.status = tr(if newer { "An update is available." } else { "Gopher is up to date." }).to_string();
+                    // A copy the installer did not make is never updated: say that instead.
+                    s.status = if s.managed { tr(if newer { "An update is available." } else { "Gopher is up to date." }).to_string() } else { Fail::NotInstalled.message().to_string() };
                     set_notes(s, &rel.notes);
                     s.release = Some(rel);
                 }
@@ -425,8 +429,10 @@ pub fn run(dir: PathBuf, dark: bool, restart: bool, activate: bool) -> i32 {
             let theme = w("DarkMode_Explorer");
             let _ = SetWindowTheme(edit, pcw(&theme), PCWSTR::null());
         }
+        let managed = engine::is_installed(&dir);
         let ui = Box::new(Ui {
             installed: engine::installed_version(&dir),
+            managed,
             dir,
             dark,
             restart,
@@ -434,7 +440,7 @@ pub fn run(dir: PathBuf, dark: bool, restart: bool, activate: bool) -> i32 {
             c,
             release: None,
             phase: Phase::Checking,
-            status: tr("Checking for updates...").to_string(),
+            status: if managed { tr("Checking for updates...") } else { Fail::NotInstalled.message() }.to_string(),
             progress: None,
             auto: engine::auto_update(),
             hot: 0,
