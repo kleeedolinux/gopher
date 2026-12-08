@@ -113,21 +113,21 @@ fn gopher() -> Vec<Row> {
         Running::Gopher => v.push(
             Row::button("Switch to Explorer now", "Closes Gopher and starts Windows Explorer. A Gopher icon next to the clock brings you back.", "Switch to Explorer", Act::ToExplorer)
                 .glyph('\u{E8AB}')
-                .keys("shell exit close"),
+                .keys("shell exit close sair fechar trocar alternar"),
         ),
         Running::Explorer => {
-            v.push(Row::button("Switch to Gopher now", "Closes Windows Explorer and starts Gopher.", "Switch to Gopher", Act::ToGopher).glyph('\u{E8AB}').keys("shell explorer return"));
+            v.push(Row::button("Switch to Gopher now", "Closes Windows Explorer and starts Gopher.", "Switch to Gopher", Act::ToGopher).glyph('\u{E8AB}').keys("shell explorer return voltar trocar alternar"));
             v.push(
                 Row::button("Return to Gopher icon", "Shows a Gopher icon next to the clock while Explorer is the shell.", "Show icon", Act::ShowHelper).glyph('\u{E7C1}').keys("tray notification area helper"),
             );
         }
         Running::Other | Running::None => v.push(Row::button("Start Gopher", "Starts the Gopher shell.", "Start Gopher", Act::ToGopher).glyph('\u{E8AB}').keys("shell")),
     }
-    v.push(Row::toggle("Use Gopher at sign-in", "Gopher replaces Windows Explorer as the shell of this user account.", signin == SignIn::Gopher, Act::SignIn).glyph('\u{E7E8}').keys("logon login winlogon shell install uninstall startup"));
+    v.push(Row::toggle("Use Gopher at sign-in", "Gopher replaces Windows Explorer as the shell of this user account.", signin == SignIn::Gopher, Act::SignIn).glyph('\u{E7E8}').keys("logon login winlogon shell install uninstall startup iniciar instalar"));
 
     v.push(Row::header("Taskbar"));
-    v.push(Row::toggle("Clipboard history", "Keeps what you copy and shows it with Win+V.", reg::dword(HKCU, K_CLIP, "Enabled") != Some(0), Act::Clip).glyph('\u{E77F}').keys("clipboard paste gclip"));
-    v.push(Row::toggle("Do not disturb", "Notifications go straight to the notification center, without pop-ups.", reg::dword(HKCU, K_SHELL, "DoNotDisturb").is_some_and(|d| d != 0), Act::Dnd).glyph('\u{E708}').keys("notifications quiet focus assist dnd toasts"));
+    v.push(Row::toggle("Clipboard history", "Keeps what you copy and shows it with Win+V.", reg::dword(HKCU, K_CLIP, "Enabled") != Some(0), Act::Clip).glyph('\u{E77F}').keys("clipboard paste gclip copiar colar"));
+    v.push(Row::toggle("Do not disturb", "Notifications go straight to the notification center, without pop-ups.", reg::dword(HKCU, K_SHELL, "DoNotDisturb").is_some_and(|d| d != 0), Act::Dnd).glyph('\u{E708}').keys("notifications quiet focus assist dnd toasts notificacoes silencio foco"));
 
     v.push(Row::header("Pinned apps"));
     let pins = pins();
@@ -138,7 +138,7 @@ fn gopher() -> Vec<Row> {
         let mut r = Row::raw(Kind::Entry, pin_name(p));
         r.desc = p.clone();
         r.icon = p.clone();
-        r.keys = "pinned apps taskbar pin".to_string();
+        r.keys = "pinned apps taskbar pin fixar fixados barra de tarefas".to_string();
         r.btns = vec![('\u{E70E}', Act::PinMove(i, true), i > 0), ('\u{E70D}', Act::PinMove(i, false), i + 1 < pins.len()), ('\u{E74D}', Act::PinRemove(i), true)];
         v.push(r);
     }
@@ -152,7 +152,7 @@ fn gopher() -> Vec<Row> {
         let exe = name.split('|').next().unwrap_or(&name);
         let mut r = Row::raw(Kind::Toggle, pin_name(exe));
         r.desc = tr("Shown on the taskbar. Turn off to move it to the overflow panel.").to_string();
-        r.keys = "tray notification area icons overflow".to_string();
+        r.keys = "tray notification area icons overflow bandeja icones".to_string();
         r.icon = exe.to_string();
         r.on = true;
         r.act = Act::TrayHide(name.clone());
@@ -161,7 +161,7 @@ fn gopher() -> Vec<Row> {
 
     v.push(Row::header("Updates"));
     v.push(Row::toggle("Automatic updates", "Gopher checks once a day and installs new versions by itself.", reg::dword(HKCU, K_UPDATE, "AutoUpdate") != Some(0), Act::AutoUpdate).glyph('\u{E895}').keys("update gupdate"));
-    v.push(Row::button("Check for updates now", "", "Check now", Act::CheckUpdates).glyph('\u{E777}').keys("update gupdate version"));
+    v.push(Row::button("Check for updates now", "", "Check now", Act::CheckUpdates).glyph('\u{E777}').keys("update gupdate version atualizar versao"));
 
     v.push(Row::header("Default apps"));
     let get = |name: &str| reg::string(HKCU, K_ASSOC, name);
@@ -177,7 +177,7 @@ fn gopher() -> Vec<Row> {
             }
         };
         let glyph = ['\u{E91B}', '\u{E8A5}', '\u{E8D6}', '\u{E790}'][i];
-        v.push(Row::choice(c.title, "", cur, opts).glyph(glyph).keys("default apps open with association file types"));
+        v.push(Row::choice(c.title, "", cur, opts).glyph(glyph).keys("default apps open with association file types abrir com associacao tipos de arquivo"));
     }
     v.push(
         Row::button("Register Gopher apps with Windows", "Adds the Gopher apps to \"Open with\" and to Windows' Default apps list.", "Register", Act::RegisterApps)
@@ -197,21 +197,21 @@ fn gopher() -> Vec<Row> {
 
 fn system() -> Vec<Row> {
     let mut v = vec![Row::header("Display")];
-    v.push(Row::link('\u{E7F4}', "Display settings", "", Act::Open("ms-settings:display")).desc(&sys::display()).keys("resolution scale monitor screen brightness"));
+    v.push(Row::link('\u{E7F4}', "Display settings", "", Act::Open("ms-settings:display")).desc(&sys::display()).keys("resolution scale monitor screen brightness resolucao escala tela brilho"));
     v.push(Row::link('\u{E706}', "Night light", "", Act::Open("ms-settings:nightlight")).keys("blue light display"));
 
     v.push(Row::header("Sound"));
     match sys::audio() {
         Some(a) => {
             v.push(Row::info("Output device", a.name).glyph('\u{E7F5}').keys("sound speakers headphones audio"));
-            let mut s = Row::new(Kind::Slider, "Volume").glyph('\u{E767}').keys("sound audio level");
+            let mut s = Row::new(Kind::Slider, "Volume").glyph('\u{E767}').keys("sound audio level som");
             s.level = a.level;
             v.push(s);
-            v.push(Row::toggle("Mute", "", a.muted, Act::Mute).glyph('\u{E74F}').keys("sound audio silence"));
+            v.push(Row::toggle("Mute", "", a.muted, Act::Mute).glyph('\u{E74F}').keys("sound audio silence som mudo silenciar"));
         }
         None => v.push(Row::note("No sound output device was found.")),
     }
-    v.push(Row::link('\u{E713}', "Sound settings", "", Act::Open("ms-settings:sound")).keys("audio input microphone output"));
+    v.push(Row::link('\u{E713}', "Sound settings", "", Act::Open("ms-settings:sound")).keys("audio input microphone output microfone entrada saida"));
     v.push(Row::link('\u{E7F6}', "Sound control panel", "", Act::Open("mmsys.cpl")).keys("audio playback recording devices classic"));
 
     v.push(Row::header("Power & sleep"));
@@ -222,7 +222,7 @@ fn system() -> Vec<Row> {
     if let Some((pct, ac)) = sys::battery() {
         v.push(Row::info("Battery", format!("{pct}%{}", if ac { tr(" - plugged in") } else { "" })).glyph('\u{E83F}'));
     }
-    v.push(Row::link('\u{E7E8}', "Power & sleep settings", "", Act::Open("ms-settings:powersleep")).keys("screen off timeout suspend hibernate energy"));
+    v.push(Row::link('\u{E7E8}', "Power & sleep settings", "", Act::Open("ms-settings:powersleep")).keys("screen off timeout suspend hibernate energy tela suspender hibernar bateria"));
     v.push(Row::link('\u{E713}', "Power options", "", Act::Open("powercfg.cpl")).keys("power plan energy classic lid button"));
 
     v.push(Row::header("Storage"));
@@ -232,11 +232,11 @@ fn system() -> Vec<Row> {
         r.glyph = '\u{EDA2}';
         r.value = trf("{} free of {}", &[&sys::size_text(d.free), &sys::size_text(d.total)]);
         r.level = (((d.total - d.free.min(d.total)) as f64 / d.total as f64) * 1000.0) as i32;
-        r.keys = "storage disk drive space free".to_string();
+        r.keys = "storage disk drive space free armazenamento disco unidade espaco livre".to_string();
         r.act = Act::OpenPath(format!("{}\\", d.letter));
         v.push(r);
     }
-    v.push(Row::link('\u{E713}', "Storage settings", "", Act::Open("ms-settings:storagesense")).keys("disk space cleanup storage sense"));
+    v.push(Row::link('\u{E713}', "Storage settings", "", Act::Open("ms-settings:storagesense")).keys("disk space cleanup storage sense disco espaco limpeza"));
     v.push(Row::link('\u{E74C}', "Disk Management", "", Act::Open("diskmgmt.msc")).keys("partition volume format drive"));
 
     v.push(Row::header("About this PC"));
@@ -249,7 +249,7 @@ fn system() -> Vec<Row> {
     v.push(Row::link('\u{E713}', "About", "", Act::Open("ms-settings:about")).keys("rename pc specifications system"));
     v.push(Row::link('\u{E90F}', "Advanced system settings", "", Act::Open("SystemPropertiesAdvanced.exe")).keys("environment variables performance virtual memory remote"));
     v.push(Row::link('\u{E772}', "Device Manager", "", Act::Open("devmgmt.msc")).keys("drivers hardware"));
-    v.push(Row::link('\u{E9D9}', "Task Manager", "", Act::Sibling("gtask.exe", "", "taskmgr.exe")).keys("processes performance gtask"));
+    v.push(Row::link('\u{E9D9}', "Task Manager", "", Act::Sibling("gtask.exe", "", "taskmgr.exe")).keys("processes performance gtask processos desempenho"));
     v
 }
 
@@ -259,8 +259,8 @@ fn personalization() -> Vec<Row> {
     let (apps_dark, sys_dark) = sys::theme();
     let modes = |f: fn(bool) -> Act| vec![(tr("Light").to_string(), f(false)), (tr("Dark").to_string(), f(true))];
     let mut v = vec![Row::header("Colors")];
-    v.push(Row::choice("App theme", "Windows, dialogs and the Gopher apps.", apps_dark as usize, modes(Act::AppTheme)).glyph('\u{E790}').keys("dark mode light mode theme color"));
-    v.push(Row::choice("Windows theme", "Taskbar, Start menu and notification center.", sys_dark as usize, modes(Act::SysTheme)).glyph('\u{E771}').keys("dark mode light mode theme color taskbar"));
+    v.push(Row::choice("App theme", "Windows, dialogs and the Gopher apps.", apps_dark as usize, modes(Act::AppTheme)).glyph('\u{E790}').keys("dark mode light mode theme color modo escuro claro cor"));
+    v.push(Row::choice("Windows theme", "Taskbar, Start menu and notification center.", sys_dark as usize, modes(Act::SysTheme)).glyph('\u{E771}').keys("dark mode light mode theme color taskbar modo escuro claro cor"));
     let a = gcore::accent();
     let mut acc = Row::info("Accent color", format!("#{:02X}{:02X}{:02X}", a.0 & 255, (a.0 >> 8) & 255, (a.0 >> 16) & 255)).glyph('\u{E2B1}').keys("colour highlight");
     acc.swatch = a.0 as i64;
@@ -270,10 +270,10 @@ fn personalization() -> Vec<Row> {
     v.push(Row::header("Background"));
     let wp = sys::wallpaper();
     let shown = if wp.is_empty() { tr("None").to_string() } else { wp.rsplit(['\\', '/']).next().unwrap_or(&wp).to_string() };
-    v.push(Row::button("Desktop picture", "", "Choose a picture", Act::PickWallpaper).desc(&shown).glyph('\u{E91B}').keys("wallpaper background image photo desktop"));
+    v.push(Row::button("Desktop picture", "", "Choose a picture", Act::PickWallpaper).desc(&shown).glyph('\u{E91B}').keys("wallpaper background image photo desktop papel de parede fundo foto"));
     let fits = sys::FITS.iter().enumerate().map(|(i, f)| (tr(f.0).to_string(), Act::Fit(i))).collect();
-    v.push(Row::choice("Fit", "", sys::fit(), fits).glyph('\u{E740}').keys("wallpaper background fill stretch tile center span"));
-    v.push(Row::link('\u{E713}', "Background settings", "", Act::Open("ms-settings:personalization-background")).keys("wallpaper slideshow solid color"));
+    v.push(Row::choice("Fit", "", sys::fit(), fits).glyph('\u{E740}').keys("wallpaper background fill stretch tile center span papel de parede fundo"));
+    v.push(Row::link('\u{E713}', "Background settings", "", Act::Open("ms-settings:personalization-background")).keys("wallpaper slideshow solid color papel de parede apresentacao"));
 
     v.push(Row::header("More"));
     v.push(Row::link('\u{E72E}', "Lock screen", "", Act::Open("ms-settings:lockscreen")).keys("screen saver timeout"));
@@ -317,13 +317,13 @@ fn network() -> Vec<Row> {
 
 fn apps() -> Vec<Row> {
     let mut v = vec![Row::header("Apps")];
-    v.push(Row::link('\u{E7B5}', "Startup apps", "Apps that start when you sign in.", Act::Sibling("gtask.exe", "--tab 2", "ms-settings:startupapps")).keys("autostart boot run logon"));
-    v.push(Row::link('\u{E71D}', "Apps & features", "Uninstall or change installed apps.", Act::Open("ms-settings:appsfeatures")).keys("installed programs uninstall remove"));
+    v.push(Row::link('\u{E7B5}', "Startup apps", "Apps that start when you sign in.", Act::Sibling("gtask.exe", "--tab 2", "ms-settings:startupapps")).keys("autostart boot run logon iniciar automaticamente"));
+    v.push(Row::link('\u{E71D}', "Apps & features", "Uninstall or change installed apps.", Act::Open("ms-settings:appsfeatures")).keys("installed programs uninstall remove programas instalados remover"));
     v.push(Row::link('\u{E8FB}', "Default apps", "Which Gopher app opens photos, text, music and video.", Act::Goto(P_GOPHER, "Default apps")).keys("association open with file types"));
     v.push(Row::link('\u{E7AC}', "Windows default apps", "Browser, email and file types in Windows.", Act::Open("ms-settings:defaultapps")).keys("association browser email protocol"));
     v.push(Row::link('\u{E710}', "Optional features", "", Act::Open("ms-settings:optionalfeatures")).keys("windows features add"));
     v.push(Row::link('\u{E74C}', "Programs and Features", "", Act::Open("appwiz.cpl")).keys("uninstall classic control panel windows features"));
-    v.push(Row::link('\u{E9D9}', "Task Manager", "", Act::Sibling("gtask.exe", "", "taskmgr.exe")).keys("processes performance gtask"));
+    v.push(Row::link('\u{E9D9}', "Task Manager", "", Act::Sibling("gtask.exe", "", "taskmgr.exe")).keys("processes performance gtask processos desempenho"));
     v
 }
 
@@ -357,21 +357,21 @@ fn links(list: &[L]) -> Vec<Row> {
 
 const NETWORK: &[L] = &[
     ('\u{E774}', "Network & Internet", "ms-settings:network", "", "status internet"),
-    ('\u{E701}', "Wi-Fi", "ms-settings:network-wifi", "", "wireless known networks"),
+    ('\u{E701}', "Wi-Fi", "ms-settings:network-wifi", "", "wireless known networks sem fio redes conhecidas"),
     ('\u{E839}', "Ethernet", "ms-settings:network-ethernet", "", "cable lan"),
     ('\u{E705}', "VPN", "ms-settings:network-vpn", "", "virtual private network"),
     ('\u{E709}', "Airplane mode", "ms-settings:network-airplanemode", "", "flight wireless off"),
     ('\u{E88A}', "Mobile hotspot", "ms-settings:network-mobilehotspot", "", "tethering share internet"),
     ('\u{E968}', "Proxy", "ms-settings:network-proxy", "", "server"),
-    ('\u{E8CE}', "Network connections", "ncpa.cpl", "", "adapters classic ip dns"),
+    ('\u{E8CE}', "Network connections", "ncpa.cpl", "", "adapters classic ip dns adaptadores"),
     ('\u{E83D}', "Windows Firewall", "firewall.cpl", "", "security block allow"),
     ('\u{E8D7}', "Internet options", "inetcpl.cpl", "", "proxy certificates classic"),
 ];
 
 const TIME: &[L] = &[
-    ('\u{E787}', "Date & time", "ms-settings:dateandtime", "", "clock time zone"),
+    ('\u{E787}', "Date & time", "ms-settings:dateandtime", "", "clock time zone relogio fuso horario"),
     ('\u{E909}', "Region", "ms-settings:regionformatting", "", "format country currency"),
-    ('\u{E775}', "Language", "ms-settings:regionlanguage", "", "display language keyboard layout"),
+    ('\u{E775}', "Language", "ms-settings:regionlanguage", "", "display language keyboard layout teclado"),
     ('\u{E765}', "Typing", "ms-settings:typing", "", "keyboard autocorrect spelling"),
     ('\u{E720}', "Speech", "ms-settings:speech", "", "voice"),
     ('\u{E823}', "Date and time (classic)", "timedate.cpl", "", "clock time zone additional clocks internet time"),
@@ -380,7 +380,7 @@ const TIME: &[L] = &[
 
 const ACCOUNTS: &[L] = &[
     ('\u{E77B}', "Your info", "ms-settings:yourinfo", "", "account picture microsoft account"),
-    ('\u{E8D7}', "Sign-in options", "ms-settings:signinoptions", "", "password pin fingerprint windows hello"),
+    ('\u{E8D7}', "Sign-in options", "ms-settings:signinoptions", "", "password pin fingerprint windows hello senha impressao digital"),
     ('\u{E715}', "Email & accounts", "ms-settings:emailandaccounts", "", "mail"),
     ('\u{E716}', "Family & other users", "ms-settings:otherusers", "", "add user people"),
     ('\u{E821}', "Access work or school", "ms-settings:workplace", "", "domain azure"),
@@ -390,8 +390,8 @@ const ACCOUNTS: &[L] = &[
 
 const DEVICES: &[L] = &[
     ('\u{E702}', "Bluetooth & other devices", "ms-settings:bluetooth", "", "pair wireless"),
-    ('\u{E749}', "Printers & scanners", "ms-settings:printers", "", "print"),
-    ('\u{E962}', "Mouse", "ms-settings:mousetouchpad", "", "pointer scroll buttons"),
+    ('\u{E749}', "Printers & scanners", "ms-settings:printers", "", "print imprimir"),
+    ('\u{E962}', "Mouse", "ms-settings:mousetouchpad", "", "pointer scroll buttons ponteiro rolagem botoes"),
     ('\u{EFA5}', "Touchpad", "ms-settings:devices-touchpad", "", "gestures"),
     ('\u{E765}', "Typing", "ms-settings:typing", "", "keyboard"),
     ('\u{EDC6}', "Pen & Windows Ink", "ms-settings:pen", "", "stylus"),
@@ -418,13 +418,13 @@ const PRIVACY: &[L] = &[
 ];
 
 const UPDATE: &[L] = &[
-    ('\u{E895}', "Windows Update", "ms-settings:windowsupdate", "", "updates patches"),
+    ('\u{E895}', "Windows Update", "ms-settings:windowsupdate", "", "updates patches atualizacoes atualizar"),
     ('\u{E81C}', "Update history", "ms-settings:windowsupdate-history", "", "installed updates"),
     ('\u{E83D}', "Windows Security", "windowsdefender:", "", "defender antivirus virus firewall"),
     ('\u{E8F1}', "Backup", "ms-settings:backup", "", "file history"),
     ('\u{E90F}', "Troubleshoot", "ms-settings:troubleshoot", "", "fix problems"),
-    ('\u{E777}', "Recovery", "ms-settings:recovery", "", "reset this pc advanced startup"),
-    ('\u{E8D7}', "Activation", "ms-settings:activation", "", "product key license"),
+    ('\u{E777}', "Recovery", "ms-settings:recovery", "", "reset this pc advanced startup restaurar redefinir"),
+    ('\u{E8D7}', "Activation", "ms-settings:activation", "", "product key license chave licenca"),
     ('\u{EC7A}', "For developers", "ms-settings:developers", "", "developer mode"),
     ('\u{E83D}', "Windows Firewall", "firewall.cpl", "", "security classic"),
     ('\u{E7C3}', "Event Viewer", "eventvwr.msc", "", "logs errors"),

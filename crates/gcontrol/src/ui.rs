@@ -160,7 +160,7 @@ struct App {
     page: usize,
     query: String,
     rows: Vec<Row>,
-    /// Top of each row in list coordinates, plus the total height as the last entry.
+    /// Top of each row in list coordinates, plus the bottom of the last row.
     tops: Vec<i32>,
     /// Rows of every page, built on the first search and dropped when something changes.
     all: Option<Vec<(String, Vec<Row>)>>,
@@ -195,9 +195,15 @@ impl App {
     fn nav_top(&self) -> i32 {
         self.s(if self.compact() { 8 } else { 60 })
     }
+    /// Height of a navigation item: 40, squeezed when the window is too short for all pages.
+    fn nav_item_h(&self) -> i32 {
+        let room = (self.client().bottom - self.nav_top() - self.s(6)) / PAGES.len() as i32;
+        room.clamp(self.s(24), self.s(40))
+    }
     fn nav_rect(&self, i: usize) -> RECT {
-        let y = self.nav_top() + i as i32 * self.s(40);
-        rect(0, y, self.nav_w(), y + self.s(40))
+        let h = self.nav_item_h();
+        let y = self.nav_top() + i as i32 * h;
+        rect(0, y, self.nav_w(), y + h)
     }
     /// The column the rows live in (below the search box and the title).
     fn list(&self) -> RECT {
@@ -225,7 +231,6 @@ impl App {
                 }
             }
             Kind::Hero => 100,
-            Kind::Note => 44,
             Kind::Bar => 62,
             Kind::Slider => 48,
             _ if !r.desc.is_empty() => 60,
@@ -236,17 +241,33 @@ impl App {
     fn layout(&mut self) {
         let mut y = 0;
         let mut tops = Vec::with_capacity(self.rows.len() + 1);
-        for (i, r) in self.rows.iter().enumerate() {
-            tops.push(y);
-            y += self.row_h(r, i == 0);
+        let l = self.list();
+        let wid = l.right - l.left - self.s(24);
+        unsafe {
+            let dc = GetDC(Some(self.hwnd));
+            let old = SelectObject(dc, self.fonts.small.into());
+            for (i, r) in self.rows.iter().enumerate() {
+                tops.push(y);
+                y += if r.kind == Kind::Note {
+                    // Notes wrap: as tall as their text needs at this width.
+                    let mut t: Vec<u16> = r.title.encode_utf16().collect();
+                    let mut rc = rect(0, 0, wid.max(40), 0);
+                    let h = if t.is_empty() { 0 } else { DrawTextW(dc, &mut t, &mut rc, DT_WORDBREAK | DT_CALCRECT | DT_NOPREFIX) };
+                    h + self.s(20)
+                } else {
+                    self.row_h(r, i == 0)
+                };
+            }
+            SelectObject(dc, old);
+            ReleaseDC(Some(self.hwnd), dc);
         }
-        tops.push(y + self.s(24));
+        tops.push(y);
         self.tops = tops;
         self.clamp_scroll();
     }
 
     fn total(&self) -> i32 {
-        self.tops.last().copied().unwrap_or(0)
+        self.tops.last().copied().unwrap_or(0) + self.s(24)
     }
     fn max_scroll(&self) -> i32 {
         let l = self.list();
@@ -261,9 +282,7 @@ impl App {
         let l = self.list();
         let top = self.tops.get(i).copied().unwrap_or(0);
         let bottom = self.tops.get(i + 1).copied().unwrap_or(top);
-        // The last entry of `tops` includes the bottom margin: use the row's own height.
-        let h = self.rows.get(i).map(|r| self.row_h(r, i == 0)).unwrap_or(bottom - top);
-        rect(l.left, l.top + top - self.scroll, l.right, l.top + top - self.scroll + h)
+        rect(l.left, l.top + top - self.scroll, l.right, l.top + bottom - self.scroll)
     }
 
     fn btn_rect(&self, r: &RECT, k: usize, n: usize) -> RECT {
@@ -410,8 +429,7 @@ impl App {
 
     fn ensure_visible(&mut self, i: usize) {
         let l = self.list();
-        let (Some(&top), Some(row)) = (self.tops.get(i), self.rows.get(i)) else { return };
-        let bottom = top + self.row_h(row, i == 0);
+        let (Some(&top), Some(&bottom)) = (self.tops.get(i), self.tops.get(i + 1)) else { return };
         // Keep the section header above the first row of a section in view too.
         let top = if i > 0 && self.rows[i - 1].kind == Kind::Header { self.tops[i - 1] } else { top };
         if top < self.scroll {
@@ -532,6 +550,10 @@ impl App {
             self.paint_row(dc, i, &r);
         }
         SelectClipRgn(dc, None);
+        if self.scroll > 0 {
+            // Rows are scrolled under the title: a hairline shows where the list starts.
+            fill(dc, &rect(l.left, l.top - 1, l.right, l.top), self.pal.press);
+        }
         if let Some(t) = self.scroll_thumb() {
             let col = if self.hot == Hit::Scroll || matches!(self.drag, Drag::Scroll(..)) { self.pal.border } else { self.pal.press };
             fill(dc, &t, col);
@@ -622,7 +644,7 @@ impl App {
             }
             Kind::Note => {
                 SelectObject(dc, self.fonts.small.into());
-                text(dc, &row.title, &rect(lx, r.top + s(6), r.right - s(12), r.bottom), self.pal.dim, DT_WORDBREAK);
+                text(dc, &row.title, &rect(lx, r.top + s(8), r.right - s(12), r.bottom), self.pal.dim, DT_WORDBREAK);
                 return;
             }
             Kind::Hero => {
@@ -691,10 +713,14 @@ impl App {
                     round(dc, &pill, ph, Some(if whole && hot { self.pal.hot } else { self.pal.bg }), Some((self.pal.text, s(2).max(1))));
                     round(dc, &rect(pill.left + s(5), ky, pill.left + s(5) + kd, ky + kd), kd, Some(self.pal.text), None);
                 }
-                SelectObject(dc, self.fonts.row.into());
-                let lab = rect(pill.left - s(96), r.top, pill.left - s(10), r.bottom);
-                text(dc, tr(if row.on { "On" } else { "Off" }), &lab, self.pal.text, DT_SINGLELINE | DT_VCENTER | DT_RIGHT);
-                text_right = lab.left + s(40);
+                text_right = pill.left - s(12);
+                // The state in words, when there is room for it.
+                if r.right - r.left >= s(460) {
+                    SelectObject(dc, self.fonts.row.into());
+                    let lab = rect(pill.left - s(100), r.top, pill.left - s(10), r.bottom);
+                    text(dc, tr(if row.on { "On" } else { "Off" }), &lab, self.pal.text, DT_SINGLELINE | DT_VCENTER | DT_RIGHT);
+                    text_right = lab.left;
+                }
             }
             Kind::Button => {
                 SelectObject(dc, self.fonts.row.into());
