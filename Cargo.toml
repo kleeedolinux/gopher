@@ -3,7 +3,7 @@ resolver = "2"
 members = ["crates/gcore", "crates/gshell", "crates/gfiles", "crates/gview", "crates/gnote", "crates/gsnap", "crates/gflyout", "crates/gtask", "crates/gplay", "crates/gpaint", "crates/gopen", "crates/gcalc", "crates/gclip", "crates/gupdate", "crates/gcontrol"]
 
 [workspace.package]
-version = "0.1.0"
+version = "0.2.0"
 edition = "2021"
 
 [workspace.dependencies]

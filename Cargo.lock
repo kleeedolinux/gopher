@@ -217,7 +217,7 @@ dependencies = [
 
 [[package]]
 name = "gcalc"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "embed-manifest",
  "gcore",
@@ -226,7 +226,7 @@ dependencies = [
 
 [[package]]
 name = "gclip"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "embed-manifest",
  "gcore",
@@ -235,7 +235,7 @@ dependencies = [
 
 [[package]]
 name = "gcontrol"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "embed-manifest",
  "gcore",
@@ -244,14 +244,14 @@ dependencies = [
 
 [[package]]
 name = "gcore"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "windows",
 ]
 
 [[package]]
 name = "gfiles"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "embed-manifest",
  "gcore",
@@ -260,7 +260,7 @@ dependencies = [
 
 [[package]]
 name = "gflyout"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "embed-manifest",
  "gcore",
@@ -269,7 +269,7 @@ dependencies = [
 
 [[package]]
 name = "gnote"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "embed-manifest",
  "gcore",
@@ -278,7 +278,7 @@ dependencies = [
 
 [[package]]
 name = "gopen"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "embed-manifest",
  "gcore",
@@ -287,7 +287,7 @@ dependencies = [
 
 [[package]]
 name = "gpaint"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "embed-manifest",
  "gcore",
@@ -296,7 +296,7 @@ dependencies = [
 
 [[package]]
 name = "gplay"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "embed-manifest",
  "gcore",
@@ -305,7 +305,7 @@ dependencies = [
 
 [[package]]
 name = "gshell"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "embed-manifest",
  "gcore",
@@ -314,7 +314,7 @@ dependencies = [
 
 [[package]]
 name = "gsnap"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "embed-manifest",
  "gcore",
@@ -323,7 +323,7 @@ dependencies = [
 
 [[package]]
 name = "gtask"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "embed-manifest",
  "gcore",
@@ -332,7 +332,7 @@ dependencies = [
 
 [[package]]
 name = "gupdate"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "embed-manifest",
  "gcore",
@@ -341,7 +341,7 @@ dependencies = [
 
 [[package]]
 name = "gview"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "embed-manifest",
  "gcore",
