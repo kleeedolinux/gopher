@@ -53,6 +53,34 @@ fn list_names() -> Vec<(String, String)> {
     v
 }
 
+/// Does opening this desktop item go through gopen (Gopher's file associations)? Only plain
+/// documents do: shortcuts, programs, scripts and anything without an extension keep the
+/// plain shell "open".
+fn is_document(path: &str) -> bool {
+    let name = path.rsplit(['\\', '/']).next().unwrap_or(path);
+    let Some((stem, ext)) = name.rsplit_once('.') else { return false };
+    if stem.is_empty() || ext.is_empty() {
+        return false;
+    }
+    let ext = ext.to_ascii_lowercase();
+    !matches!(ext.as_str(), "lnk" | "url" | "exe" | "com" | "bat" | "cmd" | "msi" | "scr" | "pif" | "cpl" | "msc" | "appref-ms")
+}
+
+/// Open a desktop item: documents with `gopen.exe --open` when it is installed next to us
+/// (it applies the user's Gopher file associations), everything else - folders, shortcuts,
+/// programs - with the shell.
+fn open_item(path: &str) {
+    if is_document(path) && !std::path::Path::new(path).is_dir() && run_sibling("gopen.exe", &format!("--open \"{path}\"")) {
+        return;
+    }
+    gcore::open(path);
+}
+
+/// The desktop window (null when there is none: test mode).
+pub fn hwnd() -> HWND {
+    st().map(|s| s.hwnd).unwrap_or_default()
+}
+
 /// Reload icons only if the set of desktop files actually changed.
 unsafe fn reload(s: &mut Dt, force: bool) {
     let names = list_names();
@@ -207,7 +235,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
         }
         WM_LBUTTONDBLCLK => {
             if let Some(it) = hit(s, x, y).and_then(|i| s.items.get(i)) {
-                gcore::open(&it.path);
+                open_item(&it.path);
             }
             LRESULT(0)
         }
@@ -220,9 +248,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                     let _ = InvalidateRect(Some(hwnd), None, true);
                     let Some(path) = s.items.get(i).map(|it| it.path.clone()) else { return LRESULT(0) };
                     match popup(hwnd, &[(1, "Open"), (2, "Run as administrator"), (3, "Show in Files"), (0, "-"), (4, "Properties")], p.x, p.y, TRACK_POPUP_MENU_FLAGS(0)) {
-                        1 => {
-                            gcore::open(&path);
-                        }
+                        1 => open_item(&path),
                         2 => {
                             gcore::shell_exec("runas", &path, "", "");
                         }
@@ -242,7 +268,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                 VK_F5 => reload(s, true),
                 VK_RETURN => {
                     if let Some(it) = s.sel.and_then(|i| s.items.get(i)) {
-                        gcore::open(&it.path);
+                        open_item(&it.path);
                     }
                 }
                 _ => {}
@@ -297,4 +323,23 @@ pub unsafe fn create(test: bool) -> HWND {
         let _ = ShowWindow(hwnd, SW_SHOWNOACTIVATE);
     }
     hwnd
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn only_documents_go_through_gopen() {
+        assert!(is_document(r"C:\Users\x\Desktop\photo.PNG"));
+        assert!(is_document(r"C:\Users\x\Desktop\notes.v2.txt"));
+        assert!(!is_document(r"C:\Users\x\Desktop\Game.lnk"));
+        assert!(!is_document(r"C:\Users\x\Desktop\site.URL"));
+        assert!(!is_document(r"C:\Users\x\Desktop\setup.exe"));
+        assert!(!is_document(r"C:\Users\x\Desktop\run.bat"));
+        assert!(!is_document(r"C:\Users\x\Desktop\New folder"));
+        assert!(!is_document(r"C:\Users\x.y\Desktop\New folder"));
+        assert!(!is_document(r"C:\Users\x\Desktop\.hidden"));
+        assert!(!is_document(""));
+    }
 }

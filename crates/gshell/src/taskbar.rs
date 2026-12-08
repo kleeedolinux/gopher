@@ -8,7 +8,7 @@ use crate::anim;
 use crate::icons::{self, Img};
 use crate::tray::{self, TrayIcon};
 use crate::ui::*;
-use crate::{center, desktop, notify, overflow, startmenu, thumbs};
+use crate::{center, desktop, notify, overflow, startmenu, taskview, thumbs};
 use gcore::windows::core::PCWSTR;
 use gcore::windows::Win32::Foundation::*;
 use gcore::windows::Win32::Globalization::{GetDateFormatEx, GetTimeFormatEx, DATE_LONGDATE, DATE_SHORTDATE, TIME_NOSECONDS};
@@ -30,6 +30,11 @@ pub const WM_TASKMGR: u32 = WM_APP + 2;
 pub const WM_ESCKEY: u32 = WM_APP + 3;
 /// The toast listener thread reports the system's toasts (lParam = boxed `toasts::Batch`).
 pub const WM_TOASTS: u32 = WM_APP + 4;
+/// The Run dialog was just asked for: bring it to the foreground once it exists.
+pub const WM_RUNFRONT: u32 = WM_APP + 5;
+/// Test mode: explorer's process ended and no other Shell_TrayWnd appeared (posted by the
+/// watcher thread in main.rs).
+pub const WM_EXPLORER_GONE: u32 = WM_APP + 6;
 pub const TITLE: &str = "GopherTaskbar";
 /// Registered message that toggles the notification center (`gshell --center`).
 pub const CENTER_MSG: &str = "GopherShellCenter";
@@ -37,6 +42,14 @@ pub const CENTER_MSG: &str = "GopherShellCenter";
 pub const NOTIFY_TEST: usize = 0x474E_5446;
 /// Registered message that makes a running shell leave cleanly (`gshell --exit`).
 pub const EXIT_MSG: &str = "GopherShellExit";
+/// Registered message that makes a running shell leave WITHOUT starting explorer, so that an
+/// updated gshell.exe can be started in its place (`gshell --restart`).
+pub const RESTART_MSG: &str = "GopherShellRestart";
+/// Registered message that opens the task view (`gshell --taskview`); wParam 1 = close it
+/// again after four seconds.
+pub const TASKVIEW_MSG: &str = "GopherShellTaskView";
+/// WM_COPYDATA dwData of `gshell --shell-info <file>`: the file path in UTF-16.
+pub const SHELL_INFO: usize = 0x4753_4849;
 
 const HK_FILES: i32 = 1;
 const HK_RUN: i32 = 2;
@@ -54,6 +67,12 @@ const HK_WINX: i32 = 13;
 const HK_CENTER: i32 = 14;
 /// Esc, registered only while the thumbnail flyout is open in test mode (see `set_flyout_open`).
 pub const HK_ESC: i32 = 15;
+const HK_SEARCH: i32 = 16;
+const HK_PROJECT: i32 = 17;
+const HK_ABOUT: i32 = 18;
+const HK_TASKVIEW: i32 = 19;
+/// Win+1 .. Win+9 are HK_NUM + 1 ..= HK_NUM + 9.
+const HK_NUM: i32 = 20;
 
 /// Minute clock (re-armed after every tick, aligned to the minute boundary).
 const T_CLOCK: usize = 1;
@@ -69,6 +88,8 @@ const T_HOVER: usize = 5;
 const T_LEAVE: usize = 6;
 /// Animation frames; exists only while a button is in motion.
 const T_ANIM: usize = 7;
+/// Short-lived: the Run dialog did not exist yet when it was to be raised; look again.
+const T_RUNFRONT: usize = 8;
 
 // Shell hook codes (wParam of the registered "SHELLHOOK" message, high bit masked off).
 const HSHELL_WINDOWCREATED: u32 = 1;
@@ -194,6 +215,10 @@ pub struct Tb {
     shellhook: u32,
     exitmsg: u32,
     centermsg: u32,
+    restartmsg: u32,
+    taskviewmsg: u32,
+    /// Remaining attempts of T_RUNFRONT.
+    run_tries: u32,
     min_all: Vec<HWND>,
     tracking: bool,
     poll_on: bool,
@@ -497,7 +522,7 @@ unsafe fn is_task(h: HWND, me: HWND) -> bool {
     }
     !matches!(
         class_of(h).as_str(),
-        "Progman" | "WorkerW" | "Shell_TrayWnd" | "Shell_SecondaryTrayWnd" | "GopherStart" | "GopherDesktop" | "GopherThumbs" | "GopherTrayOverflow" | "GopherToast" | "GopherCenter" | "Windows.UI.Core.CoreWindow"
+        "Progman" | "WorkerW" | "Shell_TrayWnd" | "Shell_SecondaryTrayWnd" | "GopherStart" | "GopherDesktop" | "GopherThumbs" | "GopherTrayOverflow" | "GopherToast" | "GopherCenter" | "GopherTaskView" | "Windows.UI.Core.CoreWindow"
     )
 }
 
@@ -726,6 +751,7 @@ unsafe fn remove_task(s: &mut Tb, h: HWND) -> bool {
     }
     rebuild_groups(s);
     thumbs::remove(h);
+    taskview::remove(h);
     true
 }
 
@@ -784,14 +810,26 @@ unsafe fn sync_all(s: &mut Tb) -> bool {
     }
     if changed {
         rebuild_groups(s);
-        gone.into_iter().for_each(|h| thumbs::remove(h));
+        for h in gone {
+            thumbs::remove(h);
+            taskview::remove(h);
+        }
     }
     changed
 }
 
+/// Every window that has a button on the bar, front to back (Z order), with the key of its
+/// application (what its icon is taken from).
+pub unsafe fn task_windows() -> Vec<(HWND, String)> {
+    let Some(s) = try_st() else { return Vec::new() };
+    let mut data: (Vec<HWND>, HWND) = (Vec::with_capacity(32), s.hwnd);
+    let _ = EnumWindows(Some(enum_cb), LPARAM(&mut data as *mut _ as isize));
+    data.0.into_iter().map(|h| (h, s.tasks.iter().find(|t| t.hwnd == h).map(|t| t.key.clone()).unwrap_or_else(|| unsafe { exe_of(h) }))).collect()
+}
+
 /// Is a fullscreen application (game, video) in front on our monitor?
 unsafe fn fullscreen_now(s: &Tb, fg: HWND) -> bool {
-    if fg.is_invalid() || fg == s.hwnd || matches!(class_of(fg).as_str(), "Progman" | "WorkerW" | "GopherDesktop" | "GopherStart" | "GopherThumbs" | "GopherTrayOverflow" | "GopherToast" | "GopherCenter") {
+    if fg.is_invalid() || fg == s.hwnd || matches!(class_of(fg).as_str(), "Progman" | "WorkerW" | "GopherDesktop" | "GopherStart" | "GopherThumbs" | "GopherTrayOverflow" | "GopherToast" | "GopherCenter" | "GopherTaskView") {
         return false;
     }
     let mon = MonitorFromWindow(s.hwnd, MONITOR_DEFAULTTOPRIMARY);
@@ -1079,6 +1117,28 @@ unsafe fn bar_menu(s: &mut Tb) {
     }
 }
 
+/// Win+1..9: the Nth button of the bar. Not running -> launch it; one window -> bring it to
+/// the front (or minimize it when it already is); several -> the next one of them.
+unsafe fn num_key(s: &mut Tb, i: usize) {
+    let Some(g) = s.groups.get(i) else { return };
+    let wins: Vec<HWND> = g.tasks.iter().filter_map(|&k| s.tasks.get(k)).map(|t| t.hwnd).collect();
+    let _ = KillTimer(Some(s.hwnd), T_HOVER);
+    thumbs::hide();
+    startmenu::hide();
+    let fg = GetForegroundWindow();
+    match (wins.first().copied(), wins.len()) {
+        (None, _) => new_instance(s, i),
+        (Some(h), 1) => {
+            s.active = fg; // the foreground may have changed without a shell-hook message yet
+            activate_window(s, h);
+        }
+        (Some(first), n) => {
+            let next = wins.iter().position(|h| *h == fg).and_then(|p| wins.get((p + 1) % n)).copied().unwrap_or(first);
+            show_window(next);
+        }
+    }
+}
+
 /// Window the Win+arrow keys act on.
 unsafe fn snap_target(s: &Tb) -> Option<HWND> {
     let fg = GetForegroundWindow();
@@ -1108,6 +1168,21 @@ unsafe fn on_hotkey(s: &mut Tb, id: i32) {
             gcore::open("ms-settings:");
         }
         HK_CENTER => center::toggle(),
+        HK_TASKVIEW => taskview::toggle(false),
+        HK_SEARCH => {
+            // Start with the keyboard in it: typing searches the apps.
+            thumbs::hide();
+            if !startmenu::is_open() {
+                startmenu::toggle();
+            }
+        }
+        HK_PROJECT => {
+            gcore::open("displayswitch.exe");
+        }
+        HK_ABOUT => {
+            gcore::open("ms-settings:about");
+        }
+        n if (HK_NUM + 1..=HK_NUM + 9).contains(&n) => num_key(s, (n - HK_NUM - 1) as usize),
         HK_ESC => {
             let _ = PostMessageW(Some(s.hwnd), WM_ESCKEY, WPARAM(0), LPARAM(0));
         }
@@ -1153,9 +1228,7 @@ unsafe fn on_appcommand(lp: LPARAM) {
         10 => volume(Vol::Up),   // APPCOMMAND_VOLUME_UP
         16 => media_player(),    // APPCOMMAND_LAUNCH_MEDIA_SELECT
         17 => open_files(&std::env::var("USERPROFILE").unwrap_or_else(|_| "C:\\".into())), // APPCOMMAND_LAUNCH_APP1
-        18 => {
-            gcore::open("calc.exe"); // APPCOMMAND_LAUNCH_APP2
-        }
+        18 => calculator(), // APPCOMMAND_LAUNCH_APP2
         _ => {}
     }
 }
@@ -1174,7 +1247,10 @@ unsafe fn on_shellhook(s: &mut Tb, code: u32, lp: LPARAM) {
             let mut ch = n != s.tasks.len();
             if ch {
                 rebuild_groups(s);
-                gone.into_iter().for_each(|g| thumbs::remove(g));
+                for g in gone {
+                    thumbs::remove(g);
+                    taskview::remove(g);
+                }
             }
             if code == HSHELL_WINDOWACTIVATED {
                 ch |= add_task(s, h);
@@ -1438,7 +1514,15 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
         return LRESULT(0);
     }
     if msg == s.exitmsg && msg != 0 {
-        crate::quit();
+        crate::quit(true);
+        return LRESULT(0);
+    }
+    if msg == s.restartmsg && msg != 0 {
+        crate::quit(false); // an updated gshell takes over: explorer must not start
+        return LRESULT(0);
+    }
+    if msg == s.taskviewmsg && msg != 0 {
+        taskview::toggle(wp.0 == 1);
         return LRESULT(0);
     }
     let (x, y) = (gcore::lo(lp.0), gcore::hi(lp.0));
@@ -1495,6 +1579,12 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                         if !startmenu::is_open() && !s.dragging {
                             open_thumbs(s, i);
                         }
+                    }
+                }
+                T_RUNFRONT => {
+                    s.run_tries = s.run_tries.saturating_sub(1);
+                    if run_dialog_front() || s.run_tries == 0 {
+                        let _ = KillTimer(Some(hwnd), T_RUNFRONT);
                     }
                 }
                 T_LEAVE => {
@@ -1755,6 +1845,14 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                     }
                     return LRESULT(1);
                 }
+                if cds.dwData == SHELL_INFO {
+                    // `gshell --shell-info <file>`: the path in UTF-16.
+                    if !cds.lpData.is_null() && (4..=2048).contains(&cds.cbData) && cds.lpData as usize % 2 == 0 {
+                        let wide = std::slice::from_raw_parts(cds.lpData as *const u16, cds.cbData as usize / 2);
+                        crate::write_shell_info(&gcore::from_w(wide));
+                    }
+                    return LRESULT(1);
+                }
             }
             let (r, changed) = tray::on_copydata(&mut s.tray, lp);
             if changed {
@@ -1773,6 +1871,21 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
         }
         WM_TASKMGR => {
             task_manager();
+            LRESULT(0)
+        }
+        WM_RUNFRONT => {
+            // Usually the dialog exists by the time this is dispatched (from its own message
+            // loop); if not, look again a few times.
+            if !run_dialog_front() {
+                s.run_tries = 20;
+                SetTimer(Some(hwnd), T_RUNFRONT, 50, None);
+            }
+            LRESULT(0)
+        }
+        WM_EXPLORER_GONE => {
+            if !s.shell_mode {
+                crate::explorer_gone();
+            }
             LRESULT(0)
         }
         WM_ESCKEY => {
@@ -1797,6 +1910,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
             thumbs::hide();
             overflow::hide();
             center::hide();
+            taskview::hide();
             notify::hide_all();
             // A game switching resolution is resized a moment later: never decide "not
             // fullscreen any more" right now (that would raise the bar over the game).
@@ -1885,7 +1999,7 @@ pub unsafe fn create(shell_mode: bool) -> HWND {
     let hwnd = gcore::create_window(class, TITLE, WS_POPUP | WS_CLIPCHILDREN, WS_EX_TOOLWINDOW | WS_EX_TOPMOST | WS_EX_NOACTIVATE, rect(0, 0, 100, 40), None);
 
     let tip = make_tooltip(hwnd);
-    let (hook, exit, cmsg) = (w("SHELLHOOK"), w(EXIT_MSG), w(CENTER_MSG));
+    let (hook, exit, cmsg, rmsg, tvmsg) = (w("SHELLHOOK"), w(EXIT_MSG), w(CENTER_MSG), w(RESTART_MSG), w(TASKVIEW_MSG));
     *std::ptr::addr_of_mut!(TB) = Some(Tb {
         hwnd,
         shell_mode,
@@ -1917,6 +2031,9 @@ pub unsafe fn create(shell_mode: bool) -> HWND {
         shellhook: RegisterWindowMessageW(pcw(&hook)),
         exitmsg: RegisterWindowMessageW(pcw(&exit)),
         centermsg: RegisterWindowMessageW(pcw(&cmsg)),
+        restartmsg: RegisterWindowMessageW(pcw(&rmsg)),
+        taskviewmsg: RegisterWindowMessageW(pcw(&tvmsg)),
+        run_tries: 0,
         min_all: Vec::new(),
         tracking: false,
         poll_on: false,
@@ -1952,6 +2069,10 @@ pub unsafe fn create(shell_mode: bool) -> HWND {
             (HK_SETTINGS, b'I' as u32),
             (HK_WINX, b'X' as u32),
             (HK_CENTER, b'A' as u32),
+            (HK_SEARCH, b'S' as u32),
+            (HK_PROJECT, b'P' as u32),
+            (HK_ABOUT, VK_PAUSE.0 as u32),
+            (HK_TASKVIEW, VK_TAB.0 as u32),
             (HK_UP, VK_UP.0 as u32),
             (HK_DOWN, VK_DOWN.0 as u32),
             (HK_LEFT, VK_LEFT.0 as u32),
@@ -1959,6 +2080,10 @@ pub unsafe fn create(shell_mode: bool) -> HWND {
         ];
         for (id, vk) in keys {
             let _ = RegisterHotKey(Some(hwnd), id, MOD_WIN | MOD_NOREPEAT, vk);
+        }
+        // Win+1..9: the buttons of the bar, by position.
+        for n in 1..=9 {
+            let _ = RegisterHotKey(Some(hwnd), HK_NUM + n, MOD_WIN | MOD_NOREPEAT, b'0' as u32 + n as u32);
         }
         // Screenshots: PrintScreen, Alt+PrintScreen, Win+Shift+S (gsnap runs only during capture).
         let _ = RegisterHotKey(Some(hwnd), HK_SNAP_FULL, MOD_NOREPEAT, VK_SNAPSHOT.0 as u32);

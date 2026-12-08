@@ -57,12 +57,16 @@ unsafe fn ui_object<T: Interface>(hwnd: HWND, paths: &[String]) -> Option<T> {
 pub const MENU_NONE: u32 = 0;
 pub const MENU_RENAME: u32 = 1;
 pub const MENU_DONE: u32 = 2;
+/// "Open" was chosen and the caller asked to handle it (`replaced` contains "open").
+pub const MENU_OPEN: u32 = 3;
 /// First id of the caller's own items in `popup` (`extras`).
 pub const MENU_EXTRA: u32 = 0x7000;
 
 /// Show the real shell context menu for `paths` at screen (x, y) and run the chosen command.
 /// `extras` are our own items (id >= MENU_EXTRA), inserted below the default verb; a chosen one is returned.
-pub unsafe fn popup(hwnd: HWND, paths: &[String], x: i32, y: i32, dir: &str, extras: &[(u32, String)]) -> u32 {
+/// `replaced` are the shell verbs those extras stand in for (e.g. "edit"): the shell's own items are dropped;
+/// "open" stays in the menu but comes back as MENU_OPEN instead of being run by the shell.
+pub unsafe fn popup(hwnd: HWND, paths: &[String], x: i32, y: i32, dir: &str, extras: &[(u32, String)], replaced: &[&str]) -> u32 {
     let Some(cm) = ui_object::<IContextMenu>(hwnd, paths) else { return MENU_NONE };
     let Ok(menu) = CreatePopupMenu() else { return MENU_NONE };
     let mut flags = CMF_NORMAL | CMF_CANRENAME;
@@ -79,7 +83,7 @@ pub unsafe fn popup(hwnd: HWND, paths: &[String], x: i32, y: i32, dir: &str, ext
                 let mut vb = [0u16; 64];
                 let _ = cm.GetCommandString((id - 1) as usize, GCS_VERBW, None, PSTR(vb.as_mut_ptr() as *mut u8), 63);
                 let verb = from_w(&vb).to_ascii_lowercase();
-                if verb == "pintohome" || verb == "unpinfromhome" {
+                if verb == "pintohome" || verb == "unpinfromhome" || (verb != "open" && replaced.contains(&verb.as_str())) {
                     let _ = DeleteMenu(menu, i as u32, MF_BYPOSITION);
                 }
             }
@@ -100,6 +104,8 @@ pub unsafe fn popup(hwnd: HWND, paths: &[String], x: i32, y: i32, dir: &str, ext
             let _ = cm.GetCommandString(id, GCS_VERBW, None, PSTR(vb.as_mut_ptr() as *mut u8), 63);
             if from_w(&vb).eq_ignore_ascii_case("rename") {
                 res = MENU_RENAME;
+            } else if from_w(&vb).eq_ignore_ascii_case("open") && replaced.contains(&"open") {
+                res = MENU_OPEN; // the caller opens it its own way (Gopher resolver)
             } else {
                 let d = w(dir);
                 let ci = CMINVOKECOMMANDINFOEX {

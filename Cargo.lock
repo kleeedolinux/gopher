@@ -216,6 +216,33 @@ dependencies = [
 ]
 
 [[package]]
+name = "gcalc"
+version = "0.1.0"
+dependencies = [
+ "embed-manifest",
+ "gcore",
+ "windows",
+]
+
+[[package]]
+name = "gclip"
+version = "0.1.0"
+dependencies = [
+ "embed-manifest",
+ "gcore",
+ "windows",
+]
+
+[[package]]
+name = "gcontrol"
+version = "0.1.0"
+dependencies = [
+ "embed-manifest",
+ "gcore",
+ "windows",
+]
+
+[[package]]
 name = "gcore"
 version = "0.1.0"
 dependencies = [
@@ -242,6 +269,15 @@ dependencies = [
 
 [[package]]
 name = "gnote"
+version = "0.1.0"
+dependencies = [
+ "embed-manifest",
+ "gcore",
+ "windows",
+]
+
+[[package]]
+name = "gopen"
 version = "0.1.0"
 dependencies = [
  "embed-manifest",
@@ -287,6 +323,15 @@ dependencies = [
 
 [[package]]
 name = "gtask"
+version = "0.1.0"
+dependencies = [
+ "embed-manifest",
+ "gcore",
+ "windows",
+]
+
+[[package]]
+name = "gupdate"
 version = "0.1.0"
 dependencies = [
  "embed-manifest",

@@ -16,7 +16,7 @@ from PIL import Image, ImageDraw
 
 BLACK, AMBER, WHITE = "#0E0F11", "#F5A524", "#F4F1EA"
 SIZES = [16, 20, 24, 32, 40, 48, 64, 256]
-APPS = ["gshell", "gfiles", "gview", "gnote", "gtask", "gsnap", "gflyout", "gplay", "gpaint"]
+APPS = ["gshell", "gfiles", "gview", "gnote", "gtask", "gsnap", "gflyout", "gplay", "gpaint", "gopen", "gcalc", "gupdate", "gclip"]
 HERE = os.path.dirname(os.path.abspath(__file__))
 
 # ---- primitives -----------------------------------------------------------
@@ -112,6 +112,57 @@ def glyph(app, b=1.0):
         return [
             ("line", [(196, 60), (136, 120)], w, AMBER, False),
             ("poly", [(112, 116), (140, 144), (104, 184), (62, 196), (72, 152)], WHITE, 18),
+        ]
+    if app == "gopen":
+        # "open with": amber frame open at the top-right corner, white arrow leaving through it
+        w = 24 * (1 + (b - 1) * 0.5)
+        return [
+            ("line", [(124, 76), (68, 76), (68, 188), (180, 188), (180, 132)], w, AMBER, False),
+            ("line", [(118, 138), (192, 64)], w, WHITE, False),
+            ("line", [(146, 64), (192, 64), (192, 110)], w, WHITE, False),
+        ]
+    if app == "gcalc":
+        # operator quad: amber + - x, white =
+        if b >= 1.25:  # small sizes: one big plus over an equals sign
+            w = 24
+            return [
+                ("line", [(128, 60), (128, 132)], w, AMBER, False),
+                ("line", [(92, 96), (164, 96)], w, AMBER, False),
+                ("line", [(84, 164), (172, 164)], w, WHITE, False),
+                ("line", [(84, 204), (172, 204)], w, WHITE, False),
+            ]
+        w = 18 * b
+        a, z, k = 90, 166, 24  # quadrant centres, half arm
+        d = k * 0.78
+        return [
+            ("line", [(a - k, a), (a + k, a)], w, AMBER, False),
+            ("line", [(a, a - k), (a, a + k)], w, AMBER, False),
+            ("line", [(z - k, a), (z + k, a)], w, AMBER, False),
+            ("line", [(a - d, z - d), (a + d, z + d)], w, AMBER, False),
+            ("line", [(a + d, z - d), (a - d, z + d)], w, AMBER, False),
+            ("line", [(z - k, z - 13), (z + k, z - 13)], w, WHITE, False),
+            ("line", [(z - k, z + 13), (z + k, z + 13)], w, WHITE, False),
+        ]
+    if app == "gupdate":
+        # update: amber circular arrow (open at the top right), white arrowhead closing the turn
+        w = 26 * (1 + (b - 1) * 0.5)
+        h = 34 * (1 + (b - 1) * 0.3)
+        return [
+            ("arc", 128, 132, 62, 15, 270, w, AMBER),
+            ("poly", [(132, 70 - h), (132 + h * 1.15, 70), (132, 70 + h)], WHITE, 12),
+        ]
+    if app == "gclip":
+        # clipboard: amber board, white clip on top, dark text lines
+        prims = [
+            ("rect", 60, 62, 136, 150, 22, AMBER),
+            ("rect", 94, 40, 68, 48, 14, WHITE),
+        ]
+        if b >= 1.25:  # small sizes: one heavy line
+            return prims + [("line", [(98, 150), (158, 150)], 22, BLACK, False)]
+        t = 15 * b
+        return prims + [
+            ("line", [(92, 124), (164, 124)], t, BLACK, False),
+            ("line", [(92, 160), (140, 160)], t, BLACK, False),
         ]
     raise KeyError(app)
 

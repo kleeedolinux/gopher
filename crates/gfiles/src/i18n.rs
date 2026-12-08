@@ -120,6 +120,8 @@ pub fn tr(s: &'static str) -> &'static str {
         "Open in new tab" => "Abrir em nova guia",
         "Open in new window" => "Abrir em nova janela",
         "Open file location" => "Abrir local do arquivo",
+        "Open with..." => "Abrir com...",
+        "Edit" => "Editar",
         "New tab" => "Nova guia",
         "New window" => "Nova janela",
         "Close tab" => "Fechar guia",

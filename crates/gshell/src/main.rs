@@ -14,6 +14,7 @@ mod notify;
 mod overflow;
 mod startmenu;
 mod taskbar;
+mod taskview;
 mod thumbs;
 mod toasts;
 mod tray;
@@ -37,6 +38,13 @@ static SHELL_MODE: AtomicBool = AtomicBool::new(false);
 static TASKBAR: AtomicIsize = AtomicIsize::new(0);
 /// True while the thumbnail flyout is open (Esc then closes it).
 static FLYOUT_OPEN: AtomicBool = AtomicBool::new(false);
+/// Set when this instance leaves in order to be replaced by a fresh one (test mode -> shell
+/// mode after explorer is gone): `main` starts it once the single-instance mutex is free.
+static RESPAWN: AtomicBool = AtomicBool::new(false);
+/// What SetTaskmanWindow / SetShellWindow answered in `become_shell`: 0 = ok, else the Win32
+/// error code; u32::MAX = never called (test mode). Reported by `--shell-info`.
+static TASKMAN_ERR: AtomicU32 = AtomicU32::new(u32::MAX);
+static SHELL_ERR: AtomicU32 = AtomicU32::new(u32::MAX);
 
 /// The thumbnail flyout (a no-activate popup: it never gets keys itself) opened or closed.
 /// Shell mode: the keyboard hook thread reports Esc while it is open. Test mode has no hook:
@@ -148,25 +156,33 @@ fn start_hook_thread() {
 
 // ---------- leaving ----------
 
-/// Leave the shell without asking: put the system back the way explorer expects it and,
-/// as the logon shell, hand the session over to explorer.
-pub unsafe fn quit() {
+/// Leave the shell without asking. `to_explorer`: put the system back the way explorer
+/// expects it and, as the logon shell, hand the session over to explorer. Without it
+/// (`gshell --restart`, the switch from test mode to shell mode) another gshell takes over:
+/// explorer is not started and the work area stays reserved for the next bar.
+pub unsafe fn quit(to_explorer: bool) {
     let shell = SHELL_MODE.load(Ordering::Relaxed);
     startmenu::hide();
     thumbs::hide();
     overflow::hide();
     center::hide();
+    taskview::hide();
     notify::hide_all();
     tray::drop_remote();
     if shell {
-        taskbar::set_work_area(gcore::rect(0, 0, GetSystemMetrics(SM_CXSCREEN), GetSystemMetrics(SM_CYSCREEN)));
+        if to_explorer {
+            taskbar::set_work_area(gcore::rect(0, 0, GetSystemMetrics(SM_CXSCREEN), GetSystemMetrics(SM_CYSCREEN)));
+        }
         // The shell window must be gone (GetShellWindow() == NULL) before explorer starts,
-        // or explorer opens a folder window instead of becoming the shell.
+        // or explorer opens a folder window instead of becoming the shell. Unregistering the
+        // taskman window clears the slot GetShellWindow() reads (see `become_shell`);
+        // destroying the desktop releases the shell window itself.
+        ui::user32_hwnd_call(b"SetTaskmanWindow\0", HWND::default());
         desktop::destroy();
     }
     // Destroys Shell_TrayWnd too (hotkeys and shell hook go with it) and ends the message loop.
     let _ = DestroyWindow(HWND(TASKBAR.load(Ordering::Relaxed) as *mut _));
-    if shell {
+    if shell && to_explorer {
         let root = std::env::var("SystemRoot").unwrap_or_else(|_| "C:\\Windows".into());
         spawn(&format!("\"{root}\\explorer.exe\""));
     }
@@ -179,7 +195,100 @@ pub unsafe fn exit_shell(confirm: bool) {
     if confirm && gcore::msg_box(None, text, "Gopher shell", MB_YESNO | MB_ICONQUESTION | MB_TOPMOST) != IDYES {
         return;
     }
-    quit();
+    quit(true);
+}
+
+// ---------- test mode -> shell mode ----------
+
+/// Explorer's taskbar (ours has another class while explorer runs).
+unsafe fn explorer_tray() -> Option<HWND> {
+    let tray = w("Shell_TrayWnd");
+    FindWindowW(pcw(&tray), PCWSTR::null()).ok().filter(|h| !h.is_invalid())
+}
+
+/// Test mode: sleep on explorer's process handle (no timer, no polling). When explorer ends
+/// and no other one has taken its place a moment later, tell the bar: this instance then
+/// makes way for a fresh gshell, which starts as the real shell.
+fn watch_explorer() {
+    let _ = std::thread::Builder::new().name("explorer-watch".into()).stack_size(64 * 1024).spawn(|| unsafe {
+        while let Some(tray) = explorer_tray() {
+            let mut pid = 0u32;
+            GetWindowThreadProcessId(tray, Some(&mut pid));
+            let Ok(process) = OpenProcess(PROCESS_SYNCHRONIZE, false, pid) else { return }; // not ours to watch
+            WaitForSingleObject(process, INFINITE);
+            let _ = CloseHandle(process);
+            // A crashed or restarted explorer is back within moments (winlogon restarts the
+            // logon shell by itself): only an explorer that stays away hands the shell to us.
+            std::thread::sleep(std::time::Duration::from_secs(3));
+        }
+        post_bar(taskbar::WM_EXPLORER_GONE);
+    });
+}
+
+/// Explorer ended while we were running on top of it (posted by `watch_explorer`): leave
+/// and start again, this time as the shell. Not while the session is ending - explorer
+/// exits at sign-out too.
+pub unsafe fn explorer_gone() {
+    if SHELL_MODE.load(Ordering::Relaxed) || GetSystemMetrics(SM_SHUTTINGDOWN) != 0 {
+        return;
+    }
+    if explorer_tray().is_some() {
+        watch_explorer(); // another explorer appeared meanwhile: keep watching that one
+        return;
+    }
+    RESPAWN.store(true, Ordering::Relaxed);
+    quit(false);
+}
+
+// ---------- talking to the running instance ----------
+
+/// The taskbar window of the running shell, in either mode.
+unsafe fn running_bar() -> Option<HWND> {
+    let t = w(taskbar::TITLE);
+    ["Shell_TrayWnd", "GopherTaskbar"].iter().find_map(|class| {
+        let c = w(class);
+        unsafe { FindWindowW(pcw(&c), pcw(&t)) }.ok().filter(|h| !h.is_invalid())
+    })
+}
+
+/// Post a registered message to the running shell. Returns its taskbar window.
+unsafe fn post_running(name: &str, wparam: usize) -> Option<HWND> {
+    let m = w(name);
+    let msg = RegisterWindowMessageW(pcw(&m));
+    let bar = running_bar()?;
+    if msg == 0 {
+        return None;
+    }
+    let _ = PostMessageW(Some(bar), msg, WPARAM(wparam), LPARAM(0));
+    Some(bar)
+}
+
+/// `gshell --shell-info <file>` (runs inside the shell): who the system thinks the shell is.
+pub unsafe fn write_shell_info(path: &str) {
+    use std::fmt::Write;
+    let describe = |h: HWND| if h.is_invalid() { "0x0 (none)".to_string() } else { format!("{:#x} class={:?} title={:?}", h.0 as usize, ui::class_of(h), ui::title_of(h)) };
+    let outcome = |e: u32| match e {
+        0 => "ok".to_string(),
+        u32::MAX => "not called (test mode)".to_string(),
+        e => format!("FAILED, error {e}"),
+    };
+    let (shell, desk, bar) = (GetShellWindow(), desktop::hwnd(), HWND(TASKBAR.load(Ordering::Relaxed) as *mut _));
+    let mut wa = RECT::default();
+    let _ = SystemParametersInfoW(SPI_GETWORKAREA, 0, Some(&mut wa as *mut _ as *mut _), SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS(0));
+    let mut o = String::new();
+    let _ = writeln!(o, "mode={}", if SHELL_MODE.load(Ordering::Relaxed) { "shell" } else { "test" });
+    let _ = writeln!(o, "pid={}", GetCurrentProcessId());
+    let _ = writeln!(o, "GetShellWindow={}", describe(shell));
+    let _ = writeln!(o, "GetTaskmanWindow={}", describe(ui::user32_hwnd_get(b"GetTaskmanWindow\0")));
+    let _ = writeln!(o, "GetProgmanWindow={}", describe(ui::user32_hwnd_get(b"GetProgmanWindow\0")));
+    let _ = writeln!(o, "desktop={}", describe(desk));
+    let _ = writeln!(o, "taskbar={}", describe(bar));
+    let _ = writeln!(o, "shell_window_is_desktop={}", !desk.is_invalid() && shell == desk);
+    let _ = writeln!(o, "SetTaskmanWindow={}", outcome(TASKMAN_ERR.load(Ordering::Relaxed)));
+    let _ = writeln!(o, "SetShellWindow={}", outcome(SHELL_ERR.load(Ordering::Relaxed)));
+    let _ = writeln!(o, "work_area={},{},{},{}", wa.left, wa.top, wa.right, wa.bottom);
+    let _ = writeln!(o, "screen={}x{}", GetSystemMetrics(SM_CXSCREEN), GetSystemMetrics(SM_CYSCREEN));
+    let _ = std::fs::write(path, o);
 }
 
 // ---------- install / uninstall ----------
@@ -219,15 +328,41 @@ unsafe fn cli(arg: &str) -> bool {
         "--exit" => {
             // Ask the running shell to leave through its real exit path (work area restored,
             // explorer started in shell mode) instead of tearing its window down from outside.
-            let (t, m) = (w(taskbar::TITLE), w(taskbar::EXIT_MSG));
-            let msg = RegisterWindowMessageW(pcw(&m));
-            for class in ["Shell_TrayWnd", "GopherTaskbar"] {
-                let c = w(class);
-                if let Ok(h) = FindWindowW(pcw(&c), pcw(&t)) {
-                    if !h.is_invalid() && msg != 0 {
-                        let _ = PostMessageW(Some(h), msg, WPARAM(0), LPARAM(0));
-                    }
+            post_running(taskbar::EXIT_MSG, 0);
+        }
+        "--restart" => {
+            // For updates: the running shell leaves WITHOUT starting explorer, and this
+            // command returns once it is really gone, so `gshell --restart` followed by
+            // starting the new gshell.exe just works (the single-instance mutex is free).
+            if let Some(bar) = running_bar() {
+                let mut pid = 0u32;
+                GetWindowThreadProcessId(bar, Some(&mut pid));
+                let process = OpenProcess(PROCESS_SYNCHRONIZE, false, pid);
+                post_running(taskbar::RESTART_MSG, 0);
+                if let Ok(p) = process {
+                    WaitForSingleObject(p, 10_000);
+                    let _ = CloseHandle(p);
                 }
+            }
+        }
+        "--taskview" => {
+            // Open the task view of the running shell; it closes by itself after 4 seconds.
+            if let Some(bar) = running_bar() {
+                let mut pid = 0u32;
+                GetWindowThreadProcessId(bar, Some(&mut pid));
+                let _ = AllowSetForegroundWindow(pid); // it needs the keyboard
+                post_running(taskbar::TASKVIEW_MSG, 1);
+            }
+        }
+        "--shell-info" => {
+            // Diagnostics: the running shell writes GetShellWindow(), its desktop and taskbar
+            // windows and the work area to the given file.
+            if let (Some(file), Some(bar)) = (std::env::args().nth(2), running_bar()) {
+                let abs = std::path::absolute(&file).map(|p| p.to_string_lossy().into_owned()).unwrap_or(file);
+                let mut data = w(&abs);
+                let cds = gcore::windows::Win32::System::DataExchange::COPYDATASTRUCT { dwData: taskbar::SHELL_INFO, cbData: (data.len() * 2) as u32, lpData: data.as_mut_ptr() as *mut _ };
+                let mut r = 0usize;
+                SendMessageTimeoutW(bar, WM_COPYDATA, WPARAM(0), LPARAM(&cds as *const _ as isize), SMTO_ABORTIFHUNG, 5000, Some(&mut r));
             }
         }
         "--notify-test" => {
@@ -238,29 +373,14 @@ unsafe fn cli(arg: &str) -> bool {
                 data.push(0);
             }
             let cds = gcore::windows::Win32::System::DataExchange::COPYDATASTRUCT { dwData: taskbar::NOTIFY_TEST, cbData: (data.len() * 2) as u32, lpData: data.as_mut_ptr() as *mut _ };
-            let t = w(taskbar::TITLE);
-            for class in ["Shell_TrayWnd", "GopherTaskbar"] {
-                let c = w(class);
-                if let Ok(h) = FindWindowW(pcw(&c), pcw(&t)) {
-                    if !h.is_invalid() {
-                        let mut r = 0usize;
-                        SendMessageTimeoutW(h, WM_COPYDATA, WPARAM(0), LPARAM(&cds as *const _ as isize), SMTO_ABORTIFHUNG, 2000, Some(&mut r));
-                    }
-                }
+            if let Some(bar) = running_bar() {
+                let mut r = 0usize;
+                SendMessageTimeoutW(bar, WM_COPYDATA, WPARAM(0), LPARAM(&cds as *const _ as isize), SMTO_ABORTIFHUNG, 2000, Some(&mut r));
             }
         }
         "--center" => {
             // Hidden: toggle the notification center of the running shell.
-            let (t, m) = (w(taskbar::TITLE), w(taskbar::CENTER_MSG));
-            let msg = RegisterWindowMessageW(pcw(&m));
-            for class in ["Shell_TrayWnd", "GopherTaskbar"] {
-                let c = w(class);
-                if let Ok(h) = FindWindowW(pcw(&c), pcw(&t)) {
-                    if !h.is_invalid() && msg != 0 {
-                        let _ = PostMessageW(Some(h), msg, WPARAM(0), LPARAM(0));
-                    }
-                }
-            }
+            post_running(taskbar::CENTER_MSG, 0);
         }
         "--tray-dump" => {
             // Diagnostics: list explorer's tray icons and what the mirror keeps of them.
@@ -276,7 +396,7 @@ unsafe fn cli(arg: &str) -> bool {
         "--help" | "-h" | "/?" => {
             gcore::msg_box(
                 None,
-                "gshell.exe                start the shell (test mode if Explorer is running)\ngshell.exe --install      make Gopher the logon shell for this user\ngshell.exe --uninstall    restore Explorer as the shell\ngshell.exe --exit         stop a running Gopher shell\ngshell.exe --test-desktop show the desktop window in a normal window",
+                "gshell.exe                start the shell (test mode if Explorer is running)\ngshell.exe --install      make Gopher the logon shell for this user\ngshell.exe --uninstall    restore Explorer as the shell\ngshell.exe --exit         stop a running Gopher shell (starts Explorer if Gopher was the shell)\ngshell.exe --restart      stop a running Gopher shell without starting Explorer (to start an updated gshell.exe)\ngshell.exe --taskview     show the task view of the running shell for 4 seconds\ngshell.exe --shell-info <file>  write the running shell's window handles and work area to a file\ngshell.exe --test-desktop show the desktop window in a normal window",
                 "Gopher shell",
                 MB_OK,
             );
@@ -388,12 +508,21 @@ unsafe fn run_once(root: HKEY, view: REG_SAM_FLAGS) {
 }
 
 /// What explorer does at logon: RunOnce, Run keys, Startup folders. Once per logon session.
-unsafe fn run_startup_once() {
+/// Remember, for the rest of the logon session, that the startup programs have been run.
+/// Returns false when that was recorded before.
+unsafe fn mark_startup_done() -> bool {
     let marker = w("GopherShellStartupDone");
     if GlobalFindAtomW(pcw(&marker)) != 0 {
-        return;
+        return false;
     }
     GlobalAddAtomW(pcw(&marker));
+    true
+}
+
+unsafe fn run_startup_once() {
+    if !mark_startup_done() {
+        return;
+    }
     let _ = std::thread::Builder::new().name("startup".into()).spawn(|| unsafe {
         run_once(HKEY_LOCAL_MACHINE, KEY_WOW64_64KEY);
         run_once(HKEY_LOCAL_MACHINE, KEY_WOW64_32KEY);
@@ -418,8 +547,14 @@ unsafe fn run_startup_once() {
 }
 
 unsafe fn become_shell(taskbar: HWND, desktop: HWND) {
-    ui::user32_hwnd_call(b"SetShellWindow\0", desktop);
-    ui::user32_hwnd_call(b"SetTaskmanWindow\0", taskbar);
+    // The order matters. On Windows 10 (seen in win32kfull.sys of 19044) `_SetTaskmanWindow`
+    // does not only record the taskman window: it also writes that window into the slot of
+    // the shared desktop info that user32!GetShellWindow reads (offset 0x18, the very slot
+    // `xxxSetShellWindow` fills; GetTaskmanWindow's own slot, 0x20, is never written).
+    // Called after SetShellWindow it therefore made GetShellWindow() return the taskbar.
+    // So: taskman first, the shell window last - its handle is the one that stays.
+    TASKMAN_ERR.store(ui::user32_hwnd_call(b"SetTaskmanWindow\0", taskbar), Ordering::Relaxed);
+    SHELL_ERR.store(ui::user32_hwnd_call(b"SetShellWindow\0", desktop), Ordering::Relaxed);
 
     // Without a shell, minimized windows park as little title bars on the desktop: hide them.
     let mut mm = MINIMIZEDMETRICS { cbSize: std::mem::size_of::<MINIMIZEDMETRICS>() as u32, ..Default::default() };
@@ -468,6 +603,7 @@ fn main() {
         overflow::create();
         notify::create();
         center::create();
+        taskview::create();
         let tb = taskbar::create(shell_mode);
         TASKBAR.store(tb.0 as isize, Ordering::Relaxed);
         // Other applications' toasts, on a thread of their own that sleeps until one arrives.
@@ -478,6 +614,11 @@ fn main() {
             become_shell(tb, desk);
             start_hook_thread();
             run_startup_once();
+        } else {
+            // Explorer is the shell of this session and has run the startup programs: a
+            // gshell that takes over later (below) must not run them a second time.
+            mark_startup_done();
+            watch_explorer();
         }
         // Trim the startup working set: the shell idles almost all of the time.
         let _ = SetProcessWorkingSetSize(GetCurrentProcess(), usize::MAX, usize::MAX);
@@ -488,6 +629,18 @@ fn main() {
         let hook_thread = HOOK_THREAD.load(Ordering::Relaxed);
         if hook_thread != 0 {
             let _ = PostThreadMessageW(hook_thread, WM_QUIT, WPARAM(0), LPARAM(0));
+        }
+
+        // Explorer is gone for good: hand over to a fresh gshell, which finds no
+        // Shell_TrayWnd and becomes the shell. The single-instance mutex must be free first.
+        if RESPAWN.load(Ordering::Relaxed) {
+            if let Ok(m) = _mutex {
+                let _ = ReleaseMutex(m);
+                let _ = CloseHandle(m);
+            }
+            if let Ok(exe) = std::env::current_exe() {
+                spawn(&format!("\"{}\"", exe.to_string_lossy()));
+            }
         }
     }
 }

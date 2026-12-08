@@ -230,16 +230,55 @@ unsafe fn sleep_now() {
     });
 }
 
-/// Task Manager: ours when it is installed next to us, else the stock one.
+/// Bring the window of an already running single-instance app (known by its top-level
+/// window class) to the front, restoring it first when it is minimized. False if there is none.
+/// The shell does this itself: a second instance of the app, started by a hotkey, would not
+/// have the right to take the foreground.
+pub unsafe fn activate_class(class: &str) -> bool {
+    let c = w(class);
+    let Ok(h) = FindWindowW(pcw(&c), PCWSTR::null()) else { return false };
+    if h.is_invalid() {
+        return false;
+    }
+    if IsIconic(h).as_bool() {
+        let _ = ShowWindowAsync(h, SW_RESTORE);
+    }
+    force_foreground(h);
+    true
+}
+
+/// Launch a single-instance sibling app, or bring its window forward when it already runs.
+/// False if the app is not installed next to us.
+fn run_single(exe: &str, class: &str) -> bool {
+    if !std::path::Path::new(&gcore::sibling(exe)).exists() {
+        return false; // a stock app may own a window of that class name: not ours to raise
+    }
+    unsafe { activate_class(class) || run_sibling(exe, "") }
+}
+
+/// Task Manager: ours when it is installed next to us (one instance: an open one comes to the
+/// front), else the stock one.
 pub fn task_manager() {
-    if !run_sibling("gtask.exe", "") {
+    if !run_single("gtask.exe", "GTask") {
         gcore::open("taskmgr.exe");
     }
 }
 
 pub fn notepad() {
-    if !run_sibling("gnote.exe", "") {
+    if !run_single("gnote.exe", "GopherNote") {
         gcore::open("notepad.exe");
+    }
+}
+
+pub fn calculator() {
+    if !run_sibling("gcalc.exe", "") {
+        gcore::open("calc.exe");
+    }
+}
+
+pub fn paint_app() {
+    if !run_sibling("gpaint.exe", "") {
+        gcore::open("mspaint.exe");
     }
 }
 
@@ -288,14 +327,52 @@ pub unsafe fn make_tooltip(owner: HWND) -> HWND {
     tip
 }
 
+/// True while the Run dialog is open (it is modal on the UI thread, which keeps dispatching).
+static RUN_OPEN: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+unsafe extern "system" fn find_dialog(h: HWND, lp: LPARAM) -> gcore::windows::core::BOOL {
+    if IsWindowVisible(h).as_bool() && class_of(h) == "#32770" {
+        if let Some(out) = (lp.0 as *mut HWND).as_mut() {
+            *out = h;
+        }
+        return false.into();
+    }
+    true.into()
+}
+
+/// Bring the open Run dialog to the foreground. False while it does not exist (yet).
+pub unsafe fn run_dialog_front() -> bool {
+    if !RUN_OPEN.load(std::sync::atomic::Ordering::Relaxed) {
+        return true; // closed meanwhile: nothing left to do
+    }
+    let mut dlg = HWND::default();
+    let _ = EnumThreadWindows(GetCurrentThreadId(), Some(find_dialog), LPARAM(&mut dlg as *mut HWND as isize));
+    if dlg.is_invalid() {
+        return false;
+    }
+    force_foreground(dlg);
+    true
+}
+
 /// The stock Windows "Run" dialog (shell32 ordinal 61) - works without explorer.
+/// A dialog created by a process that is not in the foreground opens behind the other
+/// windows, so the bar is asked to raise it as soon as it exists (`taskbar::WM_RUNFRONT`,
+/// handled from inside the dialog's own message loop).
 pub unsafe fn run_dialog() {
+    use std::sync::atomic::Ordering;
     type RunFileDlg = unsafe extern "system" fn(HWND, isize, PCWSTR, PCWSTR, PCWSTR, u32);
+    if RUN_OPEN.load(Ordering::Relaxed) {
+        run_dialog_front(); // Win+R again: the open dialog, not a second one
+        return;
+    }
     let dll = w("shell32.dll");
     if let Ok(h) = LoadLibraryW(pcw(&dll)) {
         if let Some(f) = GetProcAddress(h, gcore::windows::core::PCSTR(61 as *const u8)) {
             let f: RunFileDlg = std::mem::transmute(f);
+            RUN_OPEN.store(true, Ordering::Relaxed);
+            let _ = PostMessageW(Some(crate::taskbar::bar_hwnd()), crate::taskbar::WM_RUNFRONT, WPARAM(0), LPARAM(0));
             f(HWND::default(), 0, PCWSTR::null(), PCWSTR::null(), PCWSTR::null(), 0);
+            RUN_OPEN.store(false, Ordering::Relaxed);
             return;
         }
     }
@@ -303,16 +380,34 @@ pub unsafe fn run_dialog() {
 }
 
 /// Call an undocumented `BOOL fn(HWND)` user32 export (SetShellWindow, SetTaskmanWindow, ...).
-pub unsafe fn user32_hwnd_call(name: &[u8], hwnd: HWND) -> bool {
+/// Returns 0 on success, else the Win32 error code (1 when the export does not exist).
+pub unsafe fn user32_hwnd_call(name: &[u8], hwnd: HWND) -> u32 {
     type F = unsafe extern "system" fn(HWND) -> i32;
     let dll = w("user32.dll");
     if let Ok(h) = LoadLibraryW(pcw(&dll)) {
         if let Some(f) = GetProcAddress(h, gcore::windows::core::PCSTR(name.as_ptr())) {
             let f: F = std::mem::transmute(f);
-            return f(hwnd) != 0;
+            SetLastError(WIN32_ERROR(0));
+            if f(hwnd) != 0 {
+                return 0;
+            }
+            return GetLastError().0.max(1);
         }
     }
-    false
+    1
+}
+
+/// Call an undocumented `HWND fn()` user32 export (GetTaskmanWindow, GetProgmanWindow).
+pub unsafe fn user32_hwnd_get(name: &[u8]) -> HWND {
+    type F = unsafe extern "system" fn() -> HWND;
+    let dll = w("user32.dll");
+    if let Ok(h) = LoadLibraryW(pcw(&dll)) {
+        if let Some(f) = GetProcAddress(h, gcore::windows::core::PCSTR(name.as_ptr())) {
+            let f: F = std::mem::transmute(f);
+            return f();
+        }
+    }
+    HWND::default()
 }
 
 pub fn class_of(hwnd: HWND) -> String {

@@ -1,0 +1,11 @@
+[package]
+name = "gcontrol"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+gcore.workspace = true
+windows.workspace = true
+
+[build-dependencies]
+embed-manifest.workspace = true

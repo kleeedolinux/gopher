@@ -101,6 +101,10 @@ const M_X_NEWTAB: u32 = shell::MENU_EXTRA;
 const M_X_PIN: u32 = shell::MENU_EXTRA + 1;
 const M_X_UNPIN: u32 = shell::MENU_EXTRA + 2;
 const M_X_LOCATION: u32 = shell::MENU_EXTRA + 3;
+const M_X_OPENWITH: u32 = shell::MENU_EXTRA + 4;
+const M_X_EDIT: u32 = shell::MENU_EXTRA + 5;
+/// Images gpaint can open: these get our "Edit" entry (gopen.exe --edit).
+const EDIT_EXTS: [&str; 10] = [".png", ".jpg", ".jpeg", ".jpe", ".jfif", ".bmp", ".dib", ".gif", ".tif", ".tiff"];
 
 /// View modes, smallest to largest (Ctrl+wheel order): details, list, small, medium, large, extra large.
 const MODE_NAMES: [&str; 6] = ["details", "list", "small", "medium", "large", "xlarge"];
@@ -1862,6 +1866,13 @@ impl App {
         self.gview.clone().flatten()
     }
 
+    /// Run the sibling `gopen.exe <mode> "<path>"` (--open / --edit / --with). False when it is not installed.
+    unsafe fn gopen(&self, mode: &str, path: &str) -> bool {
+        let g = gcore::sibling("gopen.exe");
+        let dir = parent(path).unwrap_or_default();
+        attrs(&g).is_some_and(|a| a & A_DIR == 0) && gcore::shell_exec("open", &g, &format!("{mode} \"{path}\""), &dir)
+    }
+
     unsafe fn open_file(&mut self, path: &str) {
         let lowp = path.to_lowercase();
         if lowp.ends_with(".lnk") {
@@ -1873,6 +1884,10 @@ impl App {
             }
         }
         let dir = parent(path).unwrap_or_else(|| self.t.shown.clone());
+        // The Gopher resolver decides (user's choice, Gopher default, Windows); below is the fallback without it.
+        if self.gopen("--open", path) {
+            return;
+        }
         if IMAGE_EXTS.iter().any(|e| lowp.ends_with(e)) {
             if let Some(g) = self.gview() {
                 if gcore::shell_exec("open", &g, &format!("\"{path}\""), &dir) {
@@ -2303,8 +2318,30 @@ impl App {
         if self.t.smode && !from_tree && paths.len() == 1 {
             extras.push((M_X_LOCATION, tr("Open file location").to_string()));
         }
+        let one_file = paths.len() == 1 && attrs(first).is_some_and(|a| a & A_DIR == 0);
+        if one_file && !self.pick && attrs(&gcore::sibling("gopen.exe")).is_some() {
+            extras.push((M_X_OPENWITH, tr("Open with...").to_string()));
+            let low = first.to_lowercase();
+            if EDIT_EXTS.iter().any(|e| low.ends_with(e)) {
+                extras.push((M_X_EDIT, tr("Edit").to_string()));
+            }
+        }
         let dir = parent(first).filter(|p| !is_pc(p)).unwrap_or_default();
-        match shell::popup(self.hwnd, paths, x, y, &dir, &extras) {
+        // With our entries present, the shell's own "Open with" / "Edit" go and "Open" comes back to us.
+        let has = |x: u32| extras.iter().any(|(id, _)| *id == x);
+        let replaced: &[&str] = match (has(M_X_OPENWITH), has(M_X_EDIT)) {
+            (true, true) => &["open", "openas", "edit"],
+            (true, false) => &["open", "openas"],
+            _ => &[],
+        };
+        match shell::popup(self.hwnd, paths, x, y, &dir, &extras, replaced) {
+            shell::MENU_OPEN => self.open_file(first),
+            M_X_OPENWITH => {
+                self.gopen("--with", first);
+            }
+            M_X_EDIT => {
+                self.gopen("--edit", first);
+            }
             shell::MENU_RENAME if !from_tree => self.rename(),
             shell::MENU_DONE => self.schedule_refresh(),
             M_X_NEWTAB => self.tab_new(first, false),

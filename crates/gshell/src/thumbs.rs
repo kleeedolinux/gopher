@@ -74,10 +74,63 @@ fn preview_rect(s: &Th, r: &RECT) -> RECT {
 }
 
 unsafe fn drop_thumb(c: &mut Card) {
-    if c.thumb != 0 {
-        let _ = DwmUnregisterThumbnail(c.thumb);
-        c.thumb = 0;
+    release(&mut c.thumb);
+}
+
+// ---------- live previews (shared with the task view) ----------
+
+/// Start a live DWM preview of `src` inside the window `dest` (0 = not available).
+pub unsafe fn register(dest: HWND, src: HWND) -> isize {
+    DwmRegisterThumbnail(dest, src).unwrap_or(0)
+}
+
+/// End a live preview (no-op for 0).
+pub unsafe fn release(thumb: &mut isize) {
+    if *thumb != 0 {
+        let _ = DwmUnregisterThumbnail(*thumb);
+        *thumb = 0;
     }
+}
+
+/// Pixel size of what a preview shows (16:9 when DWM cannot tell).
+pub unsafe fn source_size(thumb: isize) -> (i32, i32) {
+    let s = DwmQueryThumbnailSourceSize(thumb).unwrap_or(SIZE { cx: 16, cy: 9 });
+    (s.cx.max(1), s.cy.max(1))
+}
+
+/// The largest rectangle with the aspect ratio of `src` (width, height) that fits into
+/// `area`, centred there. Never larger than the source: a small window is not enlarged.
+pub fn fit(src: (i32, i32), area: &RECT) -> RECT {
+    let (aw, ah) = ((area.right - area.left).max(1), (area.bottom - area.top).max(1));
+    let (sw, sh) = (src.0.max(1), src.1.max(1));
+    let (mut dw, mut dh) = (aw, (aw as i64 * sh as i64 / sw as i64) as i32);
+    if dh > ah {
+        dh = ah;
+        dw = (ah as i64 * sw as i64 / sh as i64) as i32;
+    }
+    let (dw, dh) = (dw.min(sw).max(1), dh.min(sh).max(1));
+    let (dx, dy) = (area.left + (aw - dw) / 2, area.top + (ah - dh) / 2);
+    rect(dx, dy, dx + dw, dy + dh)
+}
+
+/// Aim a live preview at `dest` (client coordinates of its host window).
+pub unsafe fn aim(thumb: isize, dest: &RECT, opacity: u8, visible: bool) {
+    let props = DWM_THUMBNAIL_PROPERTIES {
+        dwFlags: DWM_TNP_RECTDESTINATION | DWM_TNP_VISIBLE | DWM_TNP_OPACITY | DWM_TNP_SOURCECLIENTAREAONLY,
+        rcDestination: *dest,
+        rcSource: RECT::default(),
+        opacity,
+        fVisible: visible.into(),
+        fSourceClientAreaOnly: false.into(),
+    };
+    let _ = DwmUpdateThumbnailProperties(thumb, &props);
+}
+
+/// Change only the opacity of a live preview (it is composed on top of its host window, so
+/// it has to fade along with it).
+pub unsafe fn set_opacity(thumb: isize, opacity: u8) {
+    let props = DWM_THUMBNAIL_PROPERTIES { dwFlags: DWM_TNP_OPACITY, opacity, ..Default::default() };
+    let _ = DwmUpdateThumbnailProperties(thumb, &props);
 }
 
 /// Size and place the window for the current cards and aim every live preview at its card.
@@ -109,31 +162,12 @@ unsafe fn arrange(s: &mut Th) {
             continue;
         }
         if c.thumb == 0 {
-            c.thumb = DwmRegisterThumbnail(dest, c.hwnd).unwrap_or(0);
+            c.thumb = register(dest, c.hwnd);
         }
         if c.thumb == 0 {
             continue;
         }
-        // Fit the source into the preview area, keeping its aspect ratio, centred.
-        let src = DwmQueryThumbnailSourceSize(c.thumb).unwrap_or(SIZE { cx: 16, cy: 9 });
-        let (aw, ah) = ((area.right - area.left).max(1), (area.bottom - area.top).max(1));
-        let (sw_, sh_) = (src.cx.max(1), src.cy.max(1));
-        let (mut dw, mut dh) = (aw, (aw as i64 * sh_ as i64 / sw_ as i64) as i32);
-        if dh > ah {
-            dh = ah;
-            dw = (ah as i64 * sw_ as i64 / sh_ as i64) as i32;
-        }
-        let (dw, dh) = (dw.min(sw_).max(1), dh.min(sh_).max(1)); // never enlarge a small window
-        let (dx, dy) = (area.left + (aw - dw) / 2, area.top + (ah - dh) / 2);
-        let props = DWM_THUMBNAIL_PROPERTIES {
-            dwFlags: DWM_TNP_RECTDESTINATION | DWM_TNP_VISIBLE | DWM_TNP_OPACITY | DWM_TNP_SOURCECLIENTAREAONLY,
-            rcDestination: rect(dx, dy, dx + dw, dy + dh),
-            rcSource: RECT::default(),
-            opacity: 255,
-            fVisible: true.into(),
-            fSourceClientAreaOnly: false.into(),
-        };
-        let _ = DwmUpdateThumbnailProperties(c.thumb, &props);
+        aim(c.thumb, &fit(source_size(c.thumb), &area), 255, true);
     }
     let _ = InvalidateRect(Some(s.hwnd), None, false);
 }
@@ -292,9 +326,8 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                 finish_hide(s);
             } else {
                 // The live previews are composed by DWM on top of the window: fade them along.
-                let props = DWM_THUMBNAIL_PROPERTIES { dwFlags: DWM_TNP_OPACITY, opacity: alpha, ..Default::default() };
                 for c in s.cards.iter().filter(|c| c.thumb != 0) {
-                    let _ = DwmUpdateThumbnailProperties(c.thumb, &props);
+                    set_opacity(c.thumb, alpha);
                 }
             }
             LRESULT(0)
@@ -363,4 +396,23 @@ pub unsafe fn create() {
         f_glyph: gcore::font(sc(hwnd, 10), 400, gcore::ICON_FACE),
         fade: Fade::new(hwnd),
     });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn fit_keeps_aspect_and_never_enlarges() {
+        let area = rect(10, 20, 210, 120); // 200 x 100
+        // Wide source: limited by the width, centred vertically.
+        assert_eq!(fit((1600, 400), &area), rect(10, 45, 210, 95));
+        // Tall source: limited by the height, centred horizontally.
+        assert_eq!(fit((500, 1000), &area), rect(85, 20, 135, 120));
+        // Smaller than the area: shown 1:1 in the middle.
+        assert_eq!(fit((40, 20), &area), rect(90, 60, 130, 80));
+        // Degenerate input never yields an empty or inverted rectangle.
+        let r = fit((0, 0), &rect(0, 0, 0, 0));
+        assert!(r.right > r.left && r.bottom > r.top);
+    }
 }

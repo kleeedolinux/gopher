@@ -53,7 +53,7 @@ struct Tile {
     label: &'static str,
 }
 
-const TILES: [Tile; 10] = [
+const TILES: [Tile; 11] = [
     Tile { glyph: "\u{EC50}", label: "Files" },
     Tile { glyph: "\u{EB9F}", label: "Photos" },
     Tile { glyph: "\u{E756}", label: "Terminal" },
@@ -62,6 +62,7 @@ const TILES: [Tile; 10] = [
     Tile { glyph: "\u{E8FC}", label: "Control Panel" },
     Tile { glyph: "\u{E70F}", label: "Notepad" },
     Tile { glyph: "\u{E8EF}", label: "Calculator" },
+    Tile { glyph: "\u{E790}", label: "Paint" },
     Tile { glyph: "\u{E924}", label: "Screenshot" },
     Tile { glyph: "\u{E7C4}", label: "Run..." },
 ];
@@ -360,25 +361,26 @@ fn home() -> String {
 
 unsafe fn launch_tile(i: usize) {
     hide();
-    match i {
-        0 => open_files(&home()),
-        1 => photos(),
-        2 => open_terminal(),
-        3 => {
+    // By label, so the tiles can be reordered without touching this.
+    match TILES.get(i).map(|t| t.label).unwrap_or("") {
+        "Files" => open_files(&home()),
+        "Photos" => photos(),
+        "Terminal" => open_terminal(),
+        "Settings" => {
             gcore::open("ms-settings:");
         }
-        4 => task_manager(),
-        5 => {
+        "Task Manager" => task_manager(),
+        "Control Panel" => {
             gcore::open("control.exe");
         }
-        6 => notepad(),
-        7 => {
-            gcore::open("calc.exe");
-        }
-        8 => {
+        "Notepad" => notepad(),
+        "Calculator" => calculator(), // gcalc.exe next to us, else calc.exe
+        "Paint" => paint_app(),       // gpaint.exe next to us, else mspaint.exe
+        "Screenshot" => {
             run_sibling("gsnap.exe", "region");
         }
-        _ => run_dialog(),
+        "Run..." => run_dialog(),
+        _ => {}
     }
 }
 
@@ -759,4 +761,21 @@ pub unsafe fn create() {
         mhook: None,
         fade: Fade::new(hwnd),
     });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn tiles_are_unique_and_include_the_gopher_apps() {
+        let labels: Vec<&str> = TILES.iter().map(|t| t.label).collect();
+        for l in ["Files", "Task Manager", "Notepad", "Calculator", "Paint", "Run..."] {
+            assert_eq!(labels.iter().filter(|x| **x == l).count(), 1, "{l}");
+        }
+        let mut sorted = labels.clone();
+        sorted.sort();
+        sorted.dedup();
+        assert_eq!(sorted.len(), labels.len());
+    }
 }
