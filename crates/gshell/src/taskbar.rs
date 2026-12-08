@@ -1129,8 +1129,11 @@ unsafe fn num_key(s: &mut Tb, i: usize) {
     match (wins.first().copied(), wins.len()) {
         (None, _) => new_instance(s, i),
         (Some(h), 1) => {
-            s.active = fg; // the foreground may have changed without a shell-hook message yet
-            activate_window(s, h);
+            if fg == h && !IsIconic(h).as_bool() {
+                let _ = PostMessageW(Some(h), WM_SYSCOMMAND, WPARAM(SC_MINIMIZE as usize), LPARAM(0));
+            } else {
+                show_window(h);
+            }
         }
         (Some(first), n) => {
             let next = wins.iter().position(|h| *h == fg).and_then(|p| wins.get((p + 1) % n)).copied().unwrap_or(first);

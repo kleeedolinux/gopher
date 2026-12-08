@@ -260,11 +260,11 @@ unsafe fn finish_hide(s: &mut Tv) {
 }
 
 pub fn hide() {
+    if !is_open() {
+        return;
+    }
     let Some(s) = st() else { return };
     unsafe {
-        if !IsWindowVisible(s.hwnd).as_bool() || s.fade.closing() {
-            return;
-        }
         let _ = KillTimer(Some(s.hwnd), T_AUTO);
         if s.fade.hide() {
             finish_hide(s); // no animation: gone at once

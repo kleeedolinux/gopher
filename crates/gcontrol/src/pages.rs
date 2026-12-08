@@ -1,13 +1,12 @@
 //! The pages: what each one lists. Rows are rebuilt from the live system state every time a
 //! page is shown, so the app keeps no copy of any setting.
 use crate::i18n::{tr, trf};
-use crate::model::{cat_state, pin_name, Act, Choice, Kind, Row, ASSOC_WINDOWS, CATS};
+use crate::model::{cat_state, pin_name, Act, Choice, Kind, Row, CATS};
 use crate::reg::{self, HKCU};
 use crate::shell::{self, Running, SignIn};
 use crate::sys;
 
 pub const P_GOPHER: usize = 0;
-pub const P_SYSTEM: usize = 1;
 
 /// (title, navigation glyph, command-line name)
 pub const PAGES: [(&str, char, &str); 11] = [
@@ -305,7 +304,7 @@ fn network() -> Vec<Row> {
         r.keys = "network adapter ip address connection".to_string();
         v.push(r);
     }
-    v.push(Row::button("Networks", "Wi-Fi networks and connections in the Gopher network panel.", "Open", Act::Sibling("gflyout.exe", "network --stay", "ms-settings:network")).glyph('\u{E701}').keys("wifi wireless connect flyout"));
+    v.push(Row::button("Networks", "Wi-Fi networks and connections in the Gopher network panel.", "Open", Act::Sibling("gflyout.exe", "network", "ms-settings:network")).glyph('\u{E701}').keys("wifi wireless connect flyout"));
 
     v.push(Row::header("Settings"));
     for l in NETWORK {
@@ -500,11 +499,5 @@ mod tests {
         assert!(rows.iter().any(|r| r.act == Act::ToGopher));
         assert!(rows.iter().any(|r| r.act == Act::ShowHelper));
         assert!(!rows.iter().any(|r| r.act == Act::ToExplorer));
-    }
-
-    #[test]
-    fn unused_constants_are_referenced() {
-        assert_eq!(P_SYSTEM, 1);
-        assert_eq!(ASSOC_WINDOWS, "windows");
     }
 }

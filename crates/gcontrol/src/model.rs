@@ -72,6 +72,8 @@ pub struct Row {
     /// File whose shell icon is shown left of the title ("" = none).
     pub icon: String,
     pub title: String,
+    /// English source string of the title ("" for names and paths).
+    pub src: &'static str,
     pub desc: String,
     pub value: String,
     /// Extra search terms: the English title and keywords, whatever the UI language is.
@@ -92,11 +94,12 @@ impl Row {
     pub fn new(kind: Kind, title: &'static str) -> Row {
         let mut r = Row::raw(kind, tr(title).to_string());
         r.keys = title.to_string();
+        r.src = title;
         r
     }
     /// A row with a literal title (names, paths).
     pub fn raw(kind: Kind, title: String) -> Row {
-        Row { kind, glyph: '\0', icon: String::new(), title, desc: String::new(), value: String::new(), keys: String::new(), act: Act::None, on: false, level: 0, btns: Vec::new(), options: Vec::new(), swatch: -1 }
+        Row { kind, glyph: '\0', icon: String::new(), title, src: "", desc: String::new(), value: String::new(), keys: String::new(), act: Act::None, on: false, level: 0, btns: Vec::new(), options: Vec::new(), swatch: -1 }
     }
     pub fn header(title: &'static str) -> Row {
         Row::new(Kind::Header, title)

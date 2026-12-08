@@ -1,7 +1,7 @@
 //! Read-only views of the system: sound, power, drives, this PC, network adapters, theme.
 use std::ffi::c_void;
 
-use gcore::windows::core::{Interface, GUID, HRESULT, PWSTR};
+use gcore::windows::core::{Interface, GUID, HRESULT};
 use gcore::windows::Win32::Foundation::*;
 use gcore::windows::Win32::Media::Audio::Endpoints::IAudioEndpointVolume;
 use gcore::windows::Win32::Media::Audio::{eMultimedia, eRender, IMMDevice, IMMDeviceEnumerator, MMDeviceEnumerator};
@@ -301,6 +301,3 @@ pub fn fit() -> usize {
     let s = |n: &str| reg::string(reg::HKCU, DESKTOP, n).unwrap_or_default();
     fit_index(&s("WallpaperStyle"), &s("TileWallpaper"))
 }
-
-#[allow(dead_code)]
-fn _unused(_: PWSTR) {}
