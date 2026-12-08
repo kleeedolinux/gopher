@@ -142,6 +142,31 @@ that wakes once a minute.
 </tr>
 </table>
 
+### What each one costs
+
+Memory of the release builds, measured on the development machine (Windows 10 LTSC 21H2,
+1366x768). Working set is what Task Manager shows; private is what the app itself allocated.
+
+| App | State when measured | Working set | Private |
+|---|---|---:|---:|
+| `gshell` | idle, as the shell | 2.7 MB | 6.8 MB |
+| `gcalc` | open | 6.6 MB | 1.7 MB |
+| `gclip` | running, empty history | 5.8 MB | 1.2 MB |
+| `gtask` | Processes tab, about 317 processes | 5 - 8 MB | 3.5 MB |
+| `gflyout` | calendar, network or volume open | 12 MB | 2.2 MB |
+| `gview` | 24 MP JPEG open | 14.3 MB | 5.0 MB |
+| `gnote` | four tabs | 14.5 MB | 3.0 MB |
+| `gpaint` | blank 1280x720 image | 17.9 MB | not measured |
+| `gfiles` | ordinary folder | 18.3 MB | 4.9 MB |
+| `gfiles` | folder with 100,000 files | 27.0 MB | 13.0 MB |
+| `gplay` | MP3 playing | 31.4 MB | 7.2 MB |
+| `gplay` | 720p H.264 video playing | 183.7 MB | 204.4 MB |
+
+Everything except the shell and the clipboard history is at **0 MB** when its window is closed,
+because the process is gone. Video is the one heavy case: that memory is the system's hardware
+decoder and video renderer. `gsnap`, `gopen` and `gupdate` live for a few seconds and were not
+measured.
+
 Being built right now: `gcontrol`, one place for every setting, with a switch between Gopher
 and Explorer in both directions.
 
